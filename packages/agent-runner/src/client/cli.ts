@@ -197,7 +197,7 @@ async function main(): Promise<void> {
   const command = process.argv[2] ?? "chat";
   let config: ClientConfig;
   try {
-    config = loadClientConfig();
+    config = loadClientConfig({ needsLlm: command === "chat" });
   } catch (error) {
     say(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

@@ -145,11 +145,12 @@ export interface ClientConfig extends RunnerConfig {
   ensRpcUrl: string | undefined;
 }
 
-export function loadClientConfig(): ClientConfig {
+export function loadClientConfig({ needsLlm = true } = {}): ClientConfig {
   const env = process.env;
-  const missing = ["AGENT_PRIVATE_KEY", "OPENROUTER_API_KEY"].filter(
-    (name) => !env[name]?.trim(),
-  );
+  const required = needsLlm
+    ? ["AGENT_PRIVATE_KEY", "OPENROUTER_API_KEY"]
+    : ["AGENT_PRIVATE_KEY"];
+  const missing = required.filter((name) => !env[name]?.trim());
   if (missing.length > 0) {
     throw new Error(
       `Missing ${missing.join(" and ")}. Copy .env.example to .env and set ${
