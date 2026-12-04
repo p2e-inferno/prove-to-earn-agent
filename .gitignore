@@ -9,3 +9,6 @@ coverage/
 .DS_Store
 packages/dg-vendor-subgraph/build/
 packages/dg-vendor-subgraph/generated/
+.env.*
+!.env.example
+!.env.gateway.example

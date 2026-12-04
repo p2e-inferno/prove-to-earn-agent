@@ -119,7 +119,7 @@ At the time of this public extraction:
 - `npm test` passes 38/38 suites and 364/364 tests
 - `npm run example` completes the fixture-backed quest flow end to end
 
-For live infrastructure, copy `.env.example` to `.env` and configure the services you want to exercise.
+For live infrastructure, copy `.env.gateway.example` to `.env` and configure the services you want to exercise.
 
 ## Public repo boundary
 
