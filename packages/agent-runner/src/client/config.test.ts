@@ -1,7 +1,6 @@
 /** @jest-environment node */
 import {
   DEFAULT_CLIENT_GATEWAY_URL,
-  DEFAULT_CLIENT_LLM_MODEL,
   loadClientConfig,
 } from "../config";
 
@@ -44,7 +43,7 @@ describe("loadClientConfig", () => {
     expect(config.agentPrivateKey).toBe(KEY);
     expect(config.providerAccountName).toBeNull();
     expect(config.gatewayBaseUrl).toBe(DEFAULT_CLIENT_GATEWAY_URL);
-    expect(config.llmModel).toBe(DEFAULT_CLIENT_LLM_MODEL);
+    expect(config.llmModel).toBe("google/gemini-3.1-flash-lite");
   });
 
   it("ignores AGENT_WALLET_PROVIDER=cdp and never asks for CDP credentials", () => {
