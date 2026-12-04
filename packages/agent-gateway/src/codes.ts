@@ -11,3 +11,6 @@ export const AGENT_REASON_CODES = {
 
 export type AgentReasonCode =
   (typeof AGENT_REASON_CODES)[keyof typeof AGENT_REASON_CODES];
+
+// Set on a response served from the request ledger, which settles no new payment.
+export const IDEMPOTENT_REPLAY_HEADER = "agent-idempotent-replay";
