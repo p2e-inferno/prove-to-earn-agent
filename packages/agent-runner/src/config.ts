@@ -21,6 +21,8 @@ export interface RunnerConfig {
   maxFundingSwaps?: number | null;
   maxX402PerRunRaw?: string;
   minNativeReserveRaw?: string;
+  // The owner's signed action allow-list; undefined permits every registered action.
+  allowedActions?: readonly { actionId: string; version: number }[];
   /** IANA zone the owner reads times in; UTC when unknown. */
   ownerTimeZone?: string;
   /**

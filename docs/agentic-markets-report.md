@@ -11,14 +11,24 @@ This report covers the self-custodial Prove to Earn Agent client: what was built
 | Session errors | `src/session.ts` | `AgentSessionError {code,status,retryable}` comes from the backend envelope. `invalidate()` and one 401 re-auth are built in. Existing `call()` behaviour is unchanged. |
 | MCP + x402 | `src/paid-fetch.ts` `paidRequest`, `src/session.ts` `request`, `src/client/mcp.ts` | One x402 implementation, shared with REST. It keeps the SDK headers and body (JSON-RPC id), the real status and headers, one idempotency key per logical request, the budget, holds on uncertain payments, and the trusted origin. Redirects are refused. |
 | Pairing | `src/client/pairing.ts`, `packages/agent-contracts/src/registration-grant.ts` | Grant v2 checks: exact types, domain, chain, wallet, audience, nonce, expiry. The client shows what is being authorized, asks for confirmation, signs locally, then registers. |
-| Startup | `src/client/startup.ts` | Tells apart unregistered, not ready, unauthorized, unavailable or misconfigured, and wallet mismatch (never rebinds). Applies the owner's x402 budget. Reads the execution chain from the platform. |
+| Startup | `src/client/startup.ts` | Tells apart unregistered, not ready, unauthorized, unavailable or misconfigured, and wallet mismatch (never rebinds). Applies the owner's signed policy limits: x402 budget per run, `maxFundingSwapsPerRun`, `maxSlippageBps`, `minNativeReserveRaw` and the action allow-list. Local overrides can only tighten them. Reads the execution chain from the platform. |
+| Action allow-list | `src/config.ts` `allowedActions`, `src/candidates.ts` | Locally generated candidates, including prerequisite funding swaps and vendor actions, are checked against the signed action/version list at observation, prerequisite analysis and `executeCandidate()`. An unlisted action is refused with `ACTION_NOT_AUTHORIZED` before it reaches the wallet. |
 | ENS | `src/client/ens.ts` | viem Universal Resolver with CCIP-Read. Checks `toCoinType(executionChainId)` against both the registered and the local wallet. Reads the ENSIP-26 records. `agent-endpoint[mcp]` is used only when its origin is trusted. Builds the profile link. |
 | Execution | `src/client/execute.ts` | Runs `preflight()` once (mode `owner_invoked`, ETH/USDC check), then cycles `runOnce`. Maps every `WorkerCycle` outcome. Cancellation is cooperative, at cycle boundaries, and never re-sends a transaction. Owner decisions are sent to the website. |
-| Chat | `src/client/{chat,local-tools,redact,cli}.ts` | Tool loop over dynamic MCP tools plus five bounded local tools. There is no signing, transfer or raw-transaction tool. Keys and tokens are redacted from model input and logs. Ctrl+C handling is covered. |
+| Chat | `src/client/{chat,local-tools,redact,cli}.ts` | Tool loop over dynamic MCP tools plus five bounded local tools. There is no signing, transfer or raw-transaction tool. Every message written to the model-bound history is redacted, including user input, so a pasted private key or API key never reaches the model provider. Logs are redacted too. Ctrl+C handling is covered. |
 
 ## Verified
 
-- `npm run typecheck` is clean, and `npx jest --ci` passes 51 suites and 749 tests.
+- `npm run typecheck` is clean, `npx jest --ci` passes 51 suites and 758 tests, and `npm run example` runs.
+- `startup.test.ts` uses the shared backend authorization fixture, parsed with `authorizationPolicyV1Schema`. It shows:
+  - all signed limits reach the runner config, including `maxFundingSwapsPerRun: 0`;
+  - looser local overrides are tightened to the signed limits, and stricter ones are kept.
+- `candidates.test.ts` uses the fixture's signed action list. It shows:
+  - an unauthorized quest task becomes an `ACTION_NOT_AUTHORIZED` blocker and is never analysed;
+  - an unauthorized prerequisite (`p2e_vendor_buy`) is never offered;
+  - `executeCandidate()` refuses an unauthorized action version without calling the wallet;
+  - an authorized action still executes.
+- `chat.test.ts` shows that a private key or OpenRouter key pasted into chat, with or without the `0x` prefix, never appears in any `chatCompletion` request or in the stored history.
 - `mcp.test.ts` runs a real in-process gateway: `McpServer`, `@x402/next` `withX402FromHTTPServer` and `x402HTTPResourceServer` with a stub facilitator, while the real `createLocalWallet` signs. It shows:
   - the SDK accepts 402 → paid → result;
   - one settlement;
@@ -36,15 +46,20 @@ This report covers the self-custodial Prove to Earn Agent client: what was built
 
 - Real pairing, MCP tool calls, x402 settlement, the Uniswap swap, P2E verification, xDG credit, and the agent's own ENS resolution and profile.
 - Production `/api/mcp` currently returns 404, and no ETH/USDC quest is available to a local agent yet.
+- The signed policy limits and the action allow-list against a real owner authorization. They are tested only with the shared backend fixture.
 
 ## Cross-repo blockers (Codex: `codex/agentic-markets-headless`)
 
-1. **Execution mode is overridden.**
-   - Migration 260's `BEFORE INSERT` trigger `classify_legacy_registered_agent` sets `execution_mode='scheduled'` whenever `provider_account_name IS NULL AND agent_wallet IS NOT NULL`. That overrides the `'owner_invoked'` inserted by migration 332's `register_agent`, so sessions would contradict the fixture.
-   - Ask: have 332 replace the trigger function so it skips grant-v2 local registrations, and assert the mode in `local-agent-registration.test.ts`.
-   - Until this is fixed, the client's preflight fails with a clear message. The check is not loosened.
+1. **Execution mode: resolved at source, not yet validated live.**
+   - Migration 260's `BEFORE INSERT` trigger `classify_legacy_registered_agent` used to force `execution_mode='scheduled'` on local registrations, overriding the `'owner_invoked'` inserted by migration 332.
+   - Migration 333 (`333_reconcile_local_agent_execution_mode.sql`) replaces the trigger function so it keeps `scheduled` only for local agents without an ENS name. It also moves existing local agents with an ENS name to `owner_invoked`. `local-agent-registration.test.ts` now references `owner_invoked`.
+   - The client's `owner_invoked` preflight check is unchanged.
+   - Not yet verified: the migration has not been applied to a live database, the backend database test has not been run here, and no live session has returned `owner_invoked`.
 2. **Owner decisions for local agents.** Confirm that `AgentExecutionPanel` and `GET/POST /api/agent/v1/agents/:agentId/executions` list and resolve command-less local executions.
-3. **Runner alignment.** Send runner edits as diffs against `4011a4fd`. Two local changes need to go back upstream: `session.ts` (structured errors, `invalidate`, `request`) and `paid-fetch.ts` (`paidRequest` and the reader split).
+3. **Runner alignment.** Send runner edits as diffs against `4011a4fd`. Three local changes need to go back upstream:
+   - `session.ts`: structured errors, `invalidate` and `request`;
+   - `paid-fetch.ts`: `paidRequest` and the reader split;
+   - `config.ts` and `candidates.ts`: the `allowedActions` boundary.
 4. **Operator steps:**
    - deploy the branch and migration 332;
    - enable `HEADLESS_AGENT_REGISTRATION_ENABLED` and `HEADLESS_AGENT_MCP_ENABLED`;

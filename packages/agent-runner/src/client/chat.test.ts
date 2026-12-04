@@ -134,6 +134,31 @@ describe("ChatSession", () => {
     expect(calls[1]!.messages.at(-1)).toMatchObject({ role: "tool", tool_call_id: "call-1" });
   });
 
+  it("redacts configured secrets a user pastes into chat before any model call", async () => {
+    const { complete, calls } = scriptedModel([
+      { success: true, content: `Noted ${KEY.slice(2)}.`, model: "m" },
+      { success: true, content: "Done.", model: "m" },
+    ]);
+    const session = new ChatSession({
+      ready: ready(),
+      executor: new LocalExecutor({ createWorker: jest.fn(), executionChainId: 8453, ownerConsoleUrl: "x" }),
+      complete,
+      print: () => undefined,
+    });
+
+    await session.send(`my key is ${KEY} and my OpenRouter key is ${OPENROUTER}`);
+    await session.send(`again without the prefix: ${KEY.slice(2)}`);
+
+    expect(calls).toHaveLength(2);
+    const everything = JSON.stringify(calls) + JSON.stringify(session.messages);
+    expect(everything).not.toContain(KEY.slice(2));
+    expect(everything).not.toContain(OPENROUTER);
+    expect(calls[0]!.messages.at(-1)).toEqual({
+      role: "user",
+      content: "my key is [redacted] and my OpenRouter key is [redacted]",
+    });
+  });
+
   it("refuses tools that were not offered and malformed arguments", async () => {
     const { complete, calls } = scriptedModel([
       toolCall("send_transaction", { to: "0xdead", value: "1" }),

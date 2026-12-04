@@ -36,6 +36,19 @@ import {
 import type { RunnerConfig } from "./config";
 import type { AgentWallet } from "./wallet";
 
+function signedPolicyPermits(
+  config: Pick<RunnerConfig, "allowedActions">,
+  action: { name: string; version: number },
+): boolean {
+  return (
+    !config.allowedActions ||
+    config.allowedActions.some(
+      (allowed) =>
+        allowed.actionId === action.name && allowed.version === action.version,
+    )
+  );
+}
+
 export interface CandidateTask {
   id: string;
   title: string;
@@ -294,6 +307,7 @@ export async function analyzeCandidate(args: {
   const action = actionByName(args.actionName);
   if (!action?.analyze || !action.inputSchema) return null;
   if (!action.supportsNetwork(args.config.chainId)) return null;
+  if (!signedPolicyPermits(args.config, action)) return null;
   const input = action.inputSchema.parse(args.input) as Record<string, unknown>;
   const analysis = await action.analyze(
     {
@@ -982,6 +996,14 @@ export async function observeCandidates(args: {
       });
       continue;
     }
+    if (!signedPolicyPermits(args.config, action)) {
+      fatalBlockers.push({
+        taskId: task.id,
+        code: "ACTION_NOT_AUTHORIZED",
+        message: `The signed policy does not authorize ${action.name} version ${action.version}.`,
+      });
+      continue;
+    }
 
     let input: unknown;
     try {
@@ -1258,6 +1280,13 @@ export async function executeCandidate(args: {
       status: "fatal_error",
       code: "ACTION_VERSION_UNAVAILABLE",
       message: "The candidate action is unavailable.",
+    });
+  }
+  if (!signedPolicyPermits(args.config, action)) {
+    return actionResultSchema.parse({
+      status: "fatal_error",
+      code: "ACTION_NOT_AUTHORIZED",
+      message: `The signed policy does not authorize ${action.name} version ${action.version}.`,
     });
   }
   const input = action.inputSchema.parse(candidate.input);
