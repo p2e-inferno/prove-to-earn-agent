@@ -13,7 +13,9 @@
     "typecheck": "tsc -b --force",
     "test": "jest",
     "test:watch": "jest --watch",
-    "example": "ts-node --compiler-options \"{\\\"module\\\":\\\"commonjs\\\",\\\"moduleResolution\\\":\\\"node\\\"}\" examples/minimal-usage/run.ts"
+    "example": "ts-node --compiler-options \"{\\\"module\\\":\\\"commonjs\\\",\\\"moduleResolution\\\":\\\"node\\\"}\" examples/minimal-usage/run.ts",
+    "agent": "ts-node --transpile-only -r tsconfig-paths/register --compiler-options \"{\\\"module\\\":\\\"commonjs\\\",\\\"moduleResolution\\\":\\\"node\\\"}\" packages/agent-runner/src/client/cli.ts",
+    "agent:pair": "ts-node --transpile-only -r tsconfig-paths/register --compiler-options \"{\\\"module\\\":\\\"commonjs\\\",\\\"moduleResolution\\\":\\\"node\\\"}\" packages/agent-runner/src/client/cli.ts pair"
   },
   "devDependencies": {
     "@types/jest": "^29.5.12",
