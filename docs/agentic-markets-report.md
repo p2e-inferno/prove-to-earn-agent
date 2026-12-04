@@ -13,13 +13,23 @@ This report covers the self-custodial Prove to Earn Agent client: what was built
 | Pairing | `src/client/pairing.ts`, `packages/agent-contracts/src/registration-grant.ts` | Grant v2 checks: exact types, domain, chain, wallet, audience, nonce, expiry. The client shows what is being authorized, asks for confirmation, signs locally, then registers. |
 | Startup | `src/client/startup.ts` | Tells apart unregistered, not ready, unauthorized, unavailable or misconfigured, and wallet mismatch (never rebinds). Applies the owner's signed policy limits: x402 budget per run, `maxFundingSwapsPerRun`, `maxSlippageBps`, `minNativeReserveRaw` and the action allow-list. Local overrides can only tighten them. Reads the execution chain from the platform. |
 | Action allow-list | `src/config.ts` `allowedActions`, `src/candidates.ts` | Locally generated candidates, including prerequisite funding swaps and vendor actions, are checked against the signed action/version list at observation, prerequisite analysis and `executeCandidate()`. An unlisted action is refused with `ACTION_NOT_AUTHORIZED` before it reaches the wallet. |
-| ENS | `src/client/ens.ts` | viem Universal Resolver with CCIP-Read. Checks `toCoinType(executionChainId)` against both the registered and the local wallet. Reads the ENSIP-26 records. `agent-endpoint[mcp]` is used only when its origin is trusted. Builds the profile link. |
+| ENS | `@p2e/agent-identity/ens`, through the adapter in `src/client/ens.ts` | viem Universal Resolver with CCIP-Read. Checks `toCoinType(executionChainId)` against both the registered and the local wallet. Reads the ENSIP-26 records. `agent-endpoint[mcp]` is used only when its origin is trusted. Builds the profile link. |
 | Execution | `src/client/execute.ts` | Runs `preflight()` once (mode `owner_invoked`, ETH/USDC check), then cycles `runOnce`. Maps every `WorkerCycle` outcome. Cancellation is cooperative, at cycle boundaries, and never re-sends a transaction. Owner decisions are sent to the website. |
 | Chat | `src/client/{chat,local-tools,redact,cli}.ts` | Tool loop over dynamic MCP tools plus five bounded local tools. There is no signing, transfer or raw-transaction tool. Every message written to the model-bound history is redacted, including user input, so a pasted private key or API key never reaches the model provider. Logs are redacted too. Ctrl+C handling is covered. |
 
 ## Verified
 
-- `npm run typecheck` is clean, `npx jest --ci` passes 51 suites and 758 tests, and `npm run example` runs.
+- `npm run typecheck` is clean, `npx jest --ci` passes 59 suites and 820 tests, and `npm run example` runs.
+- `@p2e/agent-identity` has its own suites:
+  - the ENS suites cover coin types, normalization, resolver and record checks, record encoding, signing without broadcasting, reconciliation, resolution and discovery;
+  - `provisioning.test.ts` replays the platform's provisioning and recovery scenarios against the package;
+  - the explorer suites run in jsdom.
+- The packed tarball was installed in standalone projects outside the monorepo. These worked:
+  - CommonJS `require`, without React loading for the ENS entry;
+  - ESM `import`;
+  - TypeScript with `node`, `bundler` and `nodenext` resolution;
+  - `ts-node` in CommonJS mode;
+  - a Next.js 16.4.6 production build with React 18.2.
 - `startup.test.ts` uses the shared backend authorization fixture, parsed with `authorizationPolicyV1Schema`. It shows:
   - all signed limits reach the runner config, including `maxFundingSwapsPerRun: 0`;
   - looser local overrides are tightened to the signed limits, and stricter ones are kept.

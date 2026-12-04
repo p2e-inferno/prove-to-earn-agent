@@ -1,0 +1,54 @@
+{
+  "name": "@p2e/agent-identity",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Agent identity for P2E Inferno agents: ENS naming, resolver publication and resolution, and the public agent explorer.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/p2e-inferno/prove-to-earn-agent.git",
+    "directory": "packages/agent-identity"
+  },
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "exports": {
+    "./ens": {
+      "types": "./dist/ens/src/index.d.ts",
+      "default": "./dist/ens/src/index.js"
+    },
+    "./explorer": {
+      "types": "./dist/explorer/src/index.d.ts",
+      "default": "./dist/explorer/src/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "typesVersions": {
+    "*": {
+      "ens": [
+        "./dist/ens/src/index.d.ts"
+      ],
+      "explorer": [
+        "./dist/explorer/src/index.d.ts"
+      ]
+    }
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "prepack": "npm run build"
+  },
+  "peerDependencies": {
+    "react": ">=18",
+    "viem": "^2.50.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "typescript": "^5.4.5"
+  }
+}

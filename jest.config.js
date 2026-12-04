@@ -14,6 +14,7 @@ module.exports = {
     "^@p2e/agent-runner$": "<rootDir>/packages/agent-runner/src/index.ts",
     "^@p2e/agent-runner/(.*)$": "<rootDir>/packages/agent-runner/src/$1",
     "^@p2e/agent-contracts$": "<rootDir>/packages/agent-contracts/src/index.ts",
+    "^@p2e/agent-identity/(.*)$": "<rootDir>/packages/agent-identity/$1/src/index.ts",
   },
   transform: {
     "^.+\\.tsx?$": [
@@ -23,6 +24,7 @@ module.exports = {
           module: "commonjs",
           moduleResolution: "node",
           esModuleInterop: true,
+          jsx: "react-jsx",
         },
       },
     ],

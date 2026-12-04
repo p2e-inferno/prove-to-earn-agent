@@ -1,3 +1,4 @@
+import { agentProfileUrl } from "@p2e/agent-identity/ens";
 import { formatUnits } from "viem";
 import type { AIToolDefinition } from "@vendor/ai-types";
 import { readBalances } from "../balances";
@@ -71,9 +72,7 @@ export interface LocalToolContext {
 
 export function profileUrl(ready: ReadyClient): string | null {
   if (ready.identity.profileUrl) return ready.identity.profileUrl;
-  return ready.agent.ensName
-    ? `${new URL(ready.config.gatewayBaseUrl).origin}/agents/${ready.agent.ensName}`
-    : null;
+  return ready.agent.ensName ? agentProfileUrl(ready.config.gatewayBaseUrl, ready.agent.ensName) : null;
 }
 
 export function identitySummary(ready: ReadyClient) {

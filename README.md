@@ -126,7 +126,7 @@ flowchart LR
   2. It then runs `runOnce()` cycle by cycle. Leases, checkpoints, the transaction journal, recovery, retries, reward claims and reports all stay in the runner.
 
   The runner's planner chooses among **deterministic candidates** built from quest task configs and live balances, and registered action handlers build every transaction. The chat model only chooses which quest to run. It cannot sign, transfer, or produce calldata.
-- **ENS identity.** At startup the client reads `ensName` and `executionChainId` from `agent_get_config`. It then:
+- **ENS identity.** The ENS code lives in the shared [`@p2e/agent-identity`](#agent-identity-package) package. At startup the client reads `ensName` and `executionChainId` from `agent_get_config`. It then:
   - resolves the name on mainnet through viem's Universal Resolver path with CCIP-Read (ENSv2-ready);
   - reads the address for `toCoinType(executionChainId)` (ENSIP-9/11);
   - checks that address against **both** the registered and the local wallet;
@@ -162,7 +162,7 @@ Recovery check: press Ctrl+C during step 4, then ask the agent to continue. The 
 
 Verified in this repository:
 - `npm run typecheck` is clean.
-- `npm test` passes 51 suites and 749 tests, including the client suites:
+- `npm test` passes 59 suites and 820 tests, including the `@p2e/agent-identity` suites and the client suites:
   - pairing against the backend's v2 fixture, with every tamper case rejected;
   - an end-to-end MCP test: real `@x402/core` signing from a local key, real `@x402/next` paywall and real MCP server, covering 402 → paid → SDK-accepted, one settlement, a stable idempotency key, no charge for a failed tool, 401 re-authentication, and the budget refusal;
   - execution-mode compatibility with the real worker preflight;
@@ -193,7 +193,9 @@ Verified in this repository:
 | [`packages/agent-runner/src/client/local-tools.ts`](packages/agent-runner/src/client/local-tools.ts) | The bounded local tool surface |
 | [`packages/agent-runner/src/client/pairing.ts`](packages/agent-runner/src/client/pairing.ts) | Grant v2 validation, local signing, registration |
 | [`packages/agent-runner/src/client/startup.ts`](packages/agent-runner/src/client/startup.ts) | Session, config check, wallet match, budget, tools, ENS |
-| [`packages/agent-runner/src/client/ens.ts`](packages/agent-runner/src/client/ens.ts) | ENSv2 resolution, ENSIP-26 records, MCP endpoint discovery |
+| [`packages/agent-runner/src/client/ens.ts`](packages/agent-runner/src/client/ens.ts) | The client's adapter over `@p2e/agent-identity/ens`: mainnet client, wallet labels, terminal output |
+| [`packages/agent-identity/ens/src`](packages/agent-identity/ens/src) | ENS naming, resolver checks, publication, resolution and MCP discovery |
+| [`packages/agent-identity/explorer/src`](packages/agent-identity/explorer/src) | The public agent explorer component and its response types |
 | [`packages/agent-runner/src/session.ts`](packages/agent-runner/src/session.ts) | Wallet session, structured errors, raw `request()` for MCP |
 | [`packages/agent-runner/src/paid-fetch.ts`](packages/agent-runner/src/paid-fetch.ts) | x402 negotiation shared by REST (`paidFetch`) and MCP (`paidRequest`) |
 | [`packages/agent-runner/src/worker.ts`](packages/agent-runner/src/worker.ts), [`run.ts`](packages/agent-runner/src/run.ts), [`planner.ts`](packages/agent-runner/src/planner.ts), [`candidates.ts`](packages/agent-runner/src/candidates.ts), [`actions/`](packages/agent-runner/src/actions) | The Agent Runner, synced from production (see [`UPSTREAM.md`](packages/agent-runner/UPSTREAM.md)) |
@@ -201,11 +203,14 @@ Verified in this repository:
 
 ### For sponsors
 
-**ENS**
-- [`client/ens.ts`](packages/agent-runner/src/client/ens.ts): resolution with `toCoinType(executionChainId)`, checks against both wallets, ENSIP-26 records, `agent-endpoint[mcp]` discovery with an origin check.
-- [`client/startup.ts`](packages/agent-runner/src/client/startup.ts): where identity is verified at startup.
-- [`client/local-tools.ts`](packages/agent-runner/src/client/local-tools.ts): the `agent_identity` tool.
-- Subnames and records are issued by the P2E Inferno backend, which is not in this repo.
+**ENS** ([`@p2e/agent-identity`](packages/agent-identity))
+- [`ens/src/name.ts`](packages/agent-identity/ens/src/name.ts): subname derivation under `p2einferno.eth` (ENSIP-15 normalization) and DNS encoding.
+- [`ens/src/resolver.ts`](packages/agent-identity/ens/src/resolver.ts): the ENSv2 Permissioned Resolver ABI, the resolver check and record availability.
+- [`ens/src/publication.ts`](packages/agent-identity/ens/src/publication.ts): ENSIP-26 records, one batched `multicall` with the execution chain's coin type, signing without broadcasting, crash-safe reconciliation, and the parent's `agent-endpoint[mcp]` record.
+- [`ens/src/identity.ts`](packages/agent-identity/ens/src/identity.ts): resolution with `toCoinType(executionChainId)` and wallet association checks.
+- [`ens/src/discovery.ts`](packages/agent-identity/ens/src/discovery.ts): `agent-endpoint[mcp]` discovery with a trusted-origin check.
+- [`explorer/src/PublicAgentExplorer.tsx`](packages/agent-identity/explorer/src/PublicAgentExplorer.tsx): the public ENS agent explorer.
+- [`client/startup.ts`](packages/agent-runner/src/client/startup.ts) and [`client/local-tools.ts`](packages/agent-runner/src/client/local-tools.ts): identity verification at startup and the `agent_identity` tool.
 
 **Uniswap**
 - [`actions/uniswap.ts`](packages/agent-runner/src/actions/uniswap.ts): the `uniswap_swap` task action, ETH_USDC included.
@@ -215,6 +220,38 @@ Verified in this repository:
 - [`network.ts`](packages/agent-runner/src/network.ts): capability-specific preflight.
 - Feedback: [`FEEDBACK.md`](FEEDBACK.md).
 
+## Agent identity package
+
+[`@p2e/agent-identity`](packages/agent-identity) is the agent identity code shared by this client and the P2E Inferno platform.
+
+- **`@p2e/agent-identity/ens`** ([`ens/src`](packages/agent-identity/ens/src)) is the ENS implementation. It covers:
+  - deriving names;
+  - checking the ENSv2 Permissioned Resolver and record availability;
+  - building ENSIP-26 records;
+  - preparing a batched publication, signed but not broadcast;
+  - reconciling a persisted transaction;
+  - resolving the name and checking wallet association;
+  - trusted-origin MCP discovery.
+
+  It takes clients, signers and configuration as arguments, and has no database, scheduler or environment access.
+- **`@p2e/agent-identity/explorer`** ([`explorer/src`](packages/agent-identity/explorer/src)) is the public agent explorer. The host injects routing, links and the lookup. It does not load with the ENS entry point, so terminal consumers never load React.
+
+**Role in P2E Inferno.** P2E Inferno consumes the packed tarball:
+
+- its ENS provisioning job calls the publication functions and persists each signed transaction before broadcasting it;
+- `/agents/<name>` renders this explorer from its existing `/api/agents/lookup` endpoint.
+
+Database access, publisher coordination and evidence retrieval stay in the platform. That integration lands in the P2E Inferno repository.
+
+Build and pack:
+
+```bash
+npm install --legacy-peer-deps
+npm pack --workspace @p2e/agent-identity
+```
+
+The package [README](packages/agent-identity/README.md) documents every export, the provisioning order, and the explorer props.
+
 ## Continuity Track: what is new
 
 **ETHGlobal Agentic Markets (this round):**
@@ -223,6 +260,7 @@ Verified in this repository:
   - wallet-session MCP with x402 paid from the local wallet;
   - bounded local quest execution and multi-quest sequencing;
   - ENSv2 identity verification and service discovery.
+- **Agent identity package:** `@p2e/agent-identity`, the ENS publication, resolution and explorer code extracted from P2E Inferno so the platform and the client share one implementation.
 - **Runner (synced to production):**
   - the extracted runner was re-synced with the production runner (69 upstream commits of recovery, payment and verification fixes);
   - structured session errors;
@@ -263,6 +301,7 @@ To self-host the extracted gateway, or to use the legacy runner commands (`run`,
 | [`packages/agent-gateway`](packages/agent-gateway) | Agent-facing HTTP routes, authentication, x402 enforcement, MCP surface, OAuth/headless authorization, World registration |
 | [`packages/agent-runner`](packages/agent-runner) | Agent planning, execution, recovery, Uniswap actions, Graph queries, spend tracking, and the self-custodial client (`src/client`) |
 | [`packages/agent-contracts`](packages/agent-contracts) | Shared Zod schemas |
+| [`packages/agent-identity`](packages/agent-identity) | Agent identity: ENS naming, publication and resolution, and the public explorer |
 | [`packages/dg-vendor-subgraph`](packages/dg-vendor-subgraph) | Subgraph indexing DG Token Vendor activity on Base |
 | [`src/vendor`](src/vendor) | Infrastructure brought across from P2E Inferno |
 | [`src/adapters`](src/adapters) | Interfaces to services that remain in the private application |
