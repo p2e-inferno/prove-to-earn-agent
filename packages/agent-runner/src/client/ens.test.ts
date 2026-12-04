@@ -1,6 +1,6 @@
 /** @jest-environment node */
 
-import { formatIdentity, resolveAgentIdentity, type EnsReader } from "./ens";
+import { createEnsClient, formatIdentity, resolveAgentIdentity, type EnsReader } from "./ens";
 
 const WALLET = "0x1111111111111111111111111111111111111111";
 const OTHER = "0x2222222222222222222222222222222222222222";
@@ -115,5 +115,18 @@ describe("resolveAgentIdentity", () => {
     expect(result.status).toBe("unavailable");
     expect(result.problems[0]).toMatch(/fetch failed/);
     expect(formatIdentity(result).join("\n")).toMatch(/quests can still run/);
+  });
+});
+
+describe("createEnsClient", () => {
+  it("reads Ethereum mainnet through the configured provider key", () => {
+    process.env.ALCHEMY_API_KEY = "alchemy-key";
+    try {
+      const client = createEnsClient();
+      expect(client.chain?.id).toBe(1);
+      expect(client.transport.url).toBe("https://eth-mainnet.g.alchemy.com/v2/alchemy-key");
+    } finally {
+      delete process.env.ALCHEMY_API_KEY;
+    }
   });
 });

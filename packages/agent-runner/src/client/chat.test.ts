@@ -3,7 +3,7 @@ import type { AIRequestOptions, AIResult } from "@vendor/ai-types";
 import { ChatSession, buildSystemPrompt, toolDefinitions } from "./chat";
 import { LocalExecutor } from "./execute";
 import { LOCAL_TOOLS } from "./local-tools";
-import { createRedactor } from "./redact";
+import { createClientRedactor, createRedactor } from "./redact";
 import type { ReadyClient } from "./startup";
 
 const KEY = `0x${"7a".repeat(32)}`;
@@ -226,5 +226,22 @@ describe("createRedactor", () => {
     expect(text).not.toContain(OPENROUTER);
     expect(text).not.toContain("abc.def");
     expect(text).not.toContain("eyJ4NDAy");
+  });
+});
+
+describe("createClientRedactor", () => {
+  it("removes the RPC provider keys that RPC error messages quote", () => {
+    process.env.ALCHEMY_API_KEY = "alchemy-secret-key";
+    process.env.INFURA_API_KEY = "infura-secret-key";
+    try {
+      const text = createClientRedactor()(
+        "HTTP request failed. URL: https://eth-mainnet.g.alchemy.com/v2/alchemy-secret-key or https://mainnet.infura.io/v3/infura-secret-key",
+      );
+      expect(text).not.toContain("alchemy-secret-key");
+      expect(text).not.toContain("infura-secret-key");
+    } finally {
+      delete process.env.ALCHEMY_API_KEY;
+      delete process.env.INFURA_API_KEY;
+    }
   });
 });

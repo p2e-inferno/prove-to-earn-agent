@@ -8,7 +8,7 @@ import type {
 import type { LocalExecutor } from "./execute";
 import { LOCAL_TOOLS, LOCAL_TOOL_NAMES, profileUrl, runLocalTool } from "./local-tools";
 import type { RemoteTool } from "./mcp";
-import { createRedactor } from "./redact";
+import { createClientRedactor } from "./redact";
 import type { ReadyClient } from "./startup";
 
 const MAX_TOOL_ROUNDS = 12;
@@ -73,10 +73,7 @@ export class ChatSession {
   constructor(private readonly deps: ChatDeps) {
     this.messages = [{ role: "system", content: buildSystemPrompt(deps.ready) }];
     this.tools = toolDefinitions(deps.ready.remoteTools);
-    this.redact = createRedactor([
-      deps.ready.config.agentPrivateKey,
-      process.env.OPENROUTER_API_KEY,
-    ]);
+    this.redact = createClientRedactor([deps.ready.config.agentPrivateKey]);
     this.complete = deps.complete ?? chatCompletion;
     this.print = deps.print ?? ((line) => process.stdout.write(`${line}\n`));
   }

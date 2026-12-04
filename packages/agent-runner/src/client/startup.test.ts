@@ -34,7 +34,6 @@ const config = {
   chainId: 8453,
   rpcUrl: "https://base.invalid",
   llmModel: "m",
-  ensRpcUrl: undefined,
 } as unknown as ClientConfig;
 
 function json(status: number, body: unknown) {

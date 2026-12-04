@@ -16,7 +16,7 @@ import {
   parsePairingPayload,
   validatePairing,
 } from "./pairing";
-import { createRedactor } from "./redact";
+import { createClientRedactor } from "./redact";
 import {
   RUNNER_SUPPORTED_CHAIN_IDS,
   describeStartupState,
@@ -145,7 +145,7 @@ async function chat(config: ClientConfig, rl: Interface): Promise<void> {
     ownerConsoleUrl: ready.ownerConsoleUrl,
   });
   const session = new ChatSession({ ready, executor, print: say });
-  const redact = createRedactor([config.agentPrivateKey, process.env.OPENROUTER_API_KEY]);
+  const redact = createClientRedactor([config.agentPrivateKey]);
   banner(ready, session.toolNames().length);
 
   let turn: AbortController | null = null;
@@ -227,7 +227,7 @@ main().catch((error) => {
     process.exitCode ||= 1;
     return;
   }
-  const redact = createRedactor([process.env.AGENT_PRIVATE_KEY, process.env.OPENROUTER_API_KEY]);
+  const redact = createClientRedactor();
   say(redact(error instanceof Error ? error.stack ?? error.message : String(error)));
   process.exit(1);
 });
