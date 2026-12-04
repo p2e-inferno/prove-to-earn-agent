@@ -132,6 +132,53 @@ export function loadConfig(): RunnerConfig {
   return config;
 }
 
+export const DEFAULT_CLIENT_GATEWAY_URL = "https://www.p2einferno.com";
+export const DEFAULT_CLIENT_LLM_MODEL = "google/gemini-2.5-flash";
+
+export interface ClientConfig extends RunnerConfig {
+  walletProvider: "local";
+  agentPrivateKey: string;
+  llmModel: string;
+  // Mainnet RPC for ENS reads; undefined uses viem's public default.
+  ensRpcUrl: string | undefined;
+}
+
+export function loadClientConfig(): ClientConfig {
+  const env = process.env;
+  const missing = ["AGENT_PRIVATE_KEY", "OPENROUTER_API_KEY"].filter(
+    (name) => !env[name]?.trim(),
+  );
+  if (missing.length > 0) {
+    throw new Error(
+      `Missing ${missing.join(" and ")}. Copy .env.example to .env and set ${
+        missing.length > 1 ? "them" : "it"
+      }.`,
+    );
+  }
+  const common = commonConfig();
+  const config: ClientConfig = {
+    ...common,
+    gatewayBaseUrl: (env.P2E_GATEWAY_URL?.trim() || DEFAULT_CLIENT_GATEWAY_URL)
+      .replace(/\/+$/, ""),
+    walletProvider: "local",
+    providerAccountName: null,
+    agentPrivateKey: env.AGENT_PRIVATE_KEY!.trim(),
+    maxFundingSwaps: env.AGENT_MAX_FUNDING_SWAPS?.trim()
+      ? Number(env.AGENT_MAX_FUNDING_SWAPS)
+      : null,
+    llmModel: common.llmModel ?? DEFAULT_CLIENT_LLM_MODEL,
+    ensRpcUrl: env.ENS_RPC_URL?.trim() || undefined,
+  };
+  if (!/^0x[0-9a-fA-F]{64}$/.test(config.agentPrivateKey)) {
+    throw new Error(
+      "AGENT_PRIVATE_KEY must be a 0x-prefixed 32-byte hex private key",
+    );
+  }
+  new URL(config.gatewayBaseUrl);
+  validateRunnerConfig(config);
+  return config;
+}
+
 export function validateRunnerConfig(config: RunnerConfig): void {
   if (
     !Number.isFinite(config.pollIntervalMs) ||
