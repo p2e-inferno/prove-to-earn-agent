@@ -381,7 +381,34 @@ export async function paidFetch<T = unknown>(
       ? { body: serializeRequestBody(options.body) }
       : {}),
   };
+  return negotiate<T>(wallet, url, init, headers, options, envelopeReader<T>());
+}
 
+interface ResponseReader<T> {
+  read(response: Response, context: ResponseContext): Promise<PaidRead<T>>;
+  recovered(
+    recovered: { status: number; body: unknown },
+    paidAmountRaw: string | undefined,
+    discounted: boolean,
+  ): PaidFetchResult<T>;
+}
+
+function envelopeReader<T>(): ResponseReader<T> {
+  return {
+    read: (response, context) => readPaidResponse<T>(response, context),
+    recovered: (recovered, paidAmountRaw, discounted) =>
+      resultFromRecovered<T>(recovered, paidAmountRaw, discounted),
+  };
+}
+
+async function negotiate<T>(
+  wallet: AgentWallet,
+  url: string,
+  init: RequestInit,
+  headers: Record<string, string>,
+  options: PaidFetchOptions,
+  reader: ResponseReader<T>,
+): Promise<PaidFetchResult<T>> {
   const http = httpClient(wallet);
 
   const response = await agentFetch(url, init);
@@ -390,7 +417,7 @@ export async function paidFetch<T = unknown>(
       options,
       url,
       headers,
-      await toResult<T>(response, UNPAID),
+      await readResult(reader, response, UNPAID),
     );
   }
 
@@ -432,7 +459,7 @@ export async function paidFetch<T = unknown>(
           options,
           url,
           headers,
-          await toResult<T>(granted, { signed: false, discounted: true }),
+          await readResult(reader, granted, { signed: false, discounted: true }),
         );
       }
       // Trial exhausted. That challenge is spent, so pay against the fresh
@@ -465,7 +492,7 @@ export async function paidFetch<T = unknown>(
           discountedQuote.accepts?.[0]?.amount,
         );
         if (reservation?.recovered) {
-          return resultFromRecovered<T>(
+          return reader.recovered(
             reservation.recovered,
             discountedQuote.accepts?.[0]?.amount,
             true,
@@ -516,7 +543,7 @@ export async function paidFetch<T = unknown>(
 
           // A non-402 answer is final for this request: a handler error is not a cue to pay full price.
           if (discountedResponse.status !== 402) {
-            const read = await readPaidResponse<T>(discountedResponse, {
+            const read = await reader.read(discountedResponse, {
               signed: true,
               discounted: true,
               amountRaw: discountedAmountRaw,
@@ -536,7 +563,7 @@ export async function paidFetch<T = unknown>(
               options,
               url,
               headers,
-              await toResult<T>(fullPriceChallenge, UNPAID),
+              await readResult(reader, fullPriceChallenge, UNPAID),
             );
           }
           paymentRequired = await readQuote(fullPriceChallenge);
@@ -556,7 +583,7 @@ export async function paidFetch<T = unknown>(
     paymentRequired.accepts?.[0]?.amount,
   );
   if (reservation?.recovered) {
-    return resultFromRecovered<T>(
+    return reader.recovered(
       reservation.recovered,
       paymentRequired.accepts?.[0]?.amount,
       false,
@@ -590,7 +617,7 @@ export async function paidFetch<T = unknown>(
       amountRaw: paymentRequired.accepts?.[0]?.amount,
     });
   }
-  const read = await readPaidResponse<T>(paidResponse, {
+  const read = await reader.read(paidResponse, {
     signed: true,
     discounted: false,
     amountRaw: paymentRequired.accepts?.[0]?.amount,
@@ -823,11 +850,12 @@ function settlementOf(
     : { settlement: "unknown" };
 }
 
-async function toResult<T>(
+async function readResult<T>(
+  reader: ResponseReader<T>,
   response: Response,
   context: ResponseContext,
 ): Promise<PaidFetchResult<T>> {
-  return (await readPaidResponse<T>(response, context)).result;
+  return (await reader.read(response, context)).result;
 }
 
 async function readPaidResponse<T>(
