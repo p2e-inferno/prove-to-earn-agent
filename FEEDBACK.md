@@ -76,6 +76,35 @@ In our case, an alternative router or aggregator could produce a perfectly valid
 
 For agentic applications, examples showing how to constrain execution to a known route, router, or pool configuration would be valuable.
 
+## Continuity Track (ETHGlobal Agentic Markets)
+
+This round adds a self-custodial terminal client. A developer's own wallet now signs the Uniswap swap. Before, a hosted agent wallet did. The Uniswap execution code is the runner's existing path: [`actions/uniswap.ts`](packages/agent-runner/src/actions/uniswap.ts), [`uniswap-action.ts`](packages/agent-runner/src/uniswap-action.ts) and [`approvals.ts`](packages/agent-runner/src/approvals.ts), re-synced from production. It now covers the ETH/USDC pair for local agents. These notes come from production fixes made between rounds and from wiring the local client.
+
+### One wallet pays for both the swap and the API
+
+The agent pays x402 fees in USDC and also swaps USDC on Uniswap, all from one wallet. If the swap spends every USDC unit, the agent cannot pay for the call that verifies the swap. The runner therefore reserves a USDC buffer and the expected API fees before any amount is offered to the swap ([`balances.ts`](packages/agent-runner/src/balances.ts) `operatingNeeds`). Swap examples rarely say that "spend all of token X" can strand an agent. An example that keeps a reserve for the wallet's other commitments would help anyone building agents.
+
+### A confirmed swap is not always readable yet
+
+Production showed that a Uniswap swap can be confirmed while the verifier's RPC node cannot return its receipt yet. Our verifier treated that as a terminal failure, so a valid swap could never be credited. The fix:
+- treats node lag and an empty receipt as retryable;
+- re-submits the same transaction hash;
+- never re-broadcasts.
+
+Guidance on telling "not found yet" from "reverted" when reading receipts for verification would help.
+
+### Gas reporting on Base has to include the L1 data fee
+
+On Base, `gasUsed * effectiveGasPrice` understates what the swap cost the wallet, because the L1 data fee is extra. Our run reports were low until we added the receipt's `l1Fee`. Swap tooling that reports total cost would avoid this. An example that shows the L2 and L1 parts separately would do the same.
+
+### Preflight should depend on the route a quest uses
+
+Our runner used to check every contract the platform might touch (the UP token, the DG Vendor) before allowing any swap. For a local agent whose only quest is ETH/USDC, that blocked a valid swap because of an unrelated contract. Preflight now checks only what the quest's route needs: Universal Router, Permit2, QuoterV2, the ETH/USDC pool and its two tokens. "Verify exactly the route you are about to use" is a pattern worth documenting for agents.
+
+### Not yet measured live
+
+This round's client has not yet run a live swap. The backend that hands quests to local agents was still being deployed at submission time; see [`docs/agentic-markets-report.md`](docs/agentic-markets-report.md). We do not report gas, slippage or latency for it.
+
 ## Scope and testing
 
 This submission uses the existing Uniswap v3 integration rather than introducing a v4 migration.
