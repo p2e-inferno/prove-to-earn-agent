@@ -401,6 +401,123 @@ function envelopeReader<T>(): ResponseReader<T> {
   };
 }
 
+export interface RawPaidRequest {
+  method: "GET" | "POST";
+  // Must include idempotency-key; paidRequest only adds the x402 headers.
+  headers: Record<string, string>;
+  body?: string;
+}
+
+// response is null when the payment was refused locally, before any request was sent.
+export async function paidRequest(
+  wallet: AgentWallet,
+  url: string,
+  request: RawPaidRequest,
+  options: Omit<PaidFetchOptions, "method" | "idempotencyKey" | "bearerToken"> = {},
+): Promise<{ response: Response | null; result: PaidFetchResult<Response> }> {
+  const headers = { ...request.headers };
+  if (!headers["idempotency-key"]) {
+    throw new Error("paidRequest requires an idempotency-key header");
+  }
+  const init: RequestInit = {
+    method: request.method,
+    headers,
+    ...(request.body !== undefined ? { body: request.body } : {}),
+  };
+  const result = await negotiate<Response>(
+    wallet,
+    url,
+    init,
+    headers,
+    {
+      ...options,
+      method: request.method,
+      idempotencyKey: headers["idempotency-key"],
+    },
+    RAW_READER,
+  );
+  return { response: result.data ?? null, result };
+}
+
+const RAW_READER: ResponseReader<Response> = {
+  async read(response, context) {
+    const outcome = context.signed ? await rawSettlementOf(response) : null;
+    const paid = outcome?.settlement === "settled";
+    const discounted = context.discounted && (!context.signed || paid);
+    return {
+      result: {
+        status: response.status,
+        ok: response.ok,
+        ...(context.signed && response.status === 402
+          ? {
+              code: "X402_PAYMENT_VALIDATION_FAILED",
+              category: "payment" as const,
+              message: "The x402 validator rejected the signed payment.",
+              retryable: false,
+            }
+          : {}),
+        data: response,
+        paid,
+        discounted,
+        ...(paid && context.amountRaw ? { paidAmountRaw: context.amountRaw } : {}),
+        ...(paid && context.savedAmountRaw
+          ? { savedAmountRaw: context.savedAmountRaw }
+          : {}),
+        ...(outcome ? { settlement: outcome.settlement } : {}),
+        ...(replayOf(response) ? { replay: replayOf(response) } : {}),
+      },
+      ...(outcome?.reason ? { unsettledReason: outcome.reason } : {}),
+    };
+  },
+  recovered(recovered, paidAmountRaw, discounted) {
+    const response = new Response(JSON.stringify(recovered.body ?? null), {
+      status: recovered.status,
+      headers: { "content-type": "application/json" },
+    });
+    return {
+      status: recovered.status,
+      ok: response.ok,
+      data: response,
+      paid: true,
+      discounted,
+      settlement: "settled",
+      ...(paidAmountRaw ? { paidAmountRaw } : {}),
+    };
+  },
+};
+
+// @x402/next omits PAYMENT-RESPONSE when a paid tool fails, so a receipt-less error proves no charge.
+async function rawSettlementOf(
+  response: Response,
+): Promise<{ settlement: X402Settlement; reason?: X402UnsettledReason }> {
+  if (response.status === 402) {
+    return { settlement: "unsettled", reason: "rejected" };
+  }
+  const receipt = settlementReceipt(response);
+  if (receipt) {
+    if (receipt.success === true) return { settlement: "settled" };
+    if (receipt.success === false) {
+      return { settlement: "unsettled", reason: "rejected" };
+    }
+    return { settlement: "unknown" };
+  }
+  if (replayOf(response)) return { settlement: "unsettled", reason: "replayed" };
+  if (response.status >= 400) {
+    return { settlement: "unsettled", reason: "handler_failed" };
+  }
+  const payload = (await response
+    .clone()
+    .json()
+    .catch(() => null)) as {
+    error?: unknown;
+    result?: { isError?: unknown };
+  } | null;
+  if (payload && (payload.error || payload.result?.isError === true)) {
+    return { settlement: "unsettled", reason: "handler_failed" };
+  }
+  return { settlement: "unknown" };
+}
+
 async function negotiate<T>(
   wallet: AgentWallet,
   url: string,
