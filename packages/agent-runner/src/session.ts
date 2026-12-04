@@ -16,6 +16,47 @@ import {
 
 const MAX_UNRESOLVED_PAYMENTS = 32;
 
+// Keeps the "Session" prefix that call() classifies as an authentication failure.
+export class AgentSessionError extends Error {
+  readonly code: string;
+  readonly status: number;
+  readonly retryable: boolean;
+
+  constructor(
+    stage: "challenge" | "issuance",
+    input: { code: string; status: number; retryable: boolean; message: string },
+  ) {
+    super(`Session ${stage} failed: ${input.message}`);
+    this.name = "AgentSessionError";
+    this.code = input.code;
+    this.status = input.status;
+    this.retryable = input.retryable;
+  }
+}
+
+function sessionFailure(
+  stage: "challenge" | "issuance",
+  response: { status: number; body: unknown },
+): AgentSessionError {
+  const envelope = gatewayErrorSchema.safeParse(response.body);
+  if (envelope.success) {
+    return new AgentSessionError(stage, {
+      code: envelope.data.code,
+      status: response.status,
+      retryable: envelope.data.retryable ?? response.status >= 500,
+      message: `${envelope.data.code}${
+        envelope.data.message ? ` (${envelope.data.message})` : ""
+      }`,
+    });
+  }
+  return new AgentSessionError(stage, {
+    code: response.status >= 500 ? "GATEWAY_UNAVAILABLE" : "SESSION_FAILED",
+    status: response.status,
+    retryable: response.status >= 500 || response.status === 0,
+    message: `malformed gateway response (HTTP ${response.status})`,
+  });
+}
+
 export class AgentSession {
   private token: string | null = null;
   private expiresAtMs = 0;
@@ -92,13 +133,24 @@ export class AgentSession {
     };
   }
 
-  private async fetchJson(path: string, body: unknown): Promise<unknown> {
+  private async fetchJson(
+    path: string,
+    body: unknown,
+  ): Promise<{ status: number; body: unknown }> {
     const response = await agentFetch(`${this.config.gatewayBaseUrl}${path}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     });
-    return response.json().catch(() => null);
+    return {
+      status: response.status,
+      body: await response.json().catch(() => null),
+    };
+  }
+
+  invalidate(): void {
+    this.token = null;
+    this.expiresAtMs = 0;
   }
 
   async bearer(): Promise<string> {
@@ -106,27 +158,26 @@ export class AgentSession {
       return this.token;
     }
 
-    const challenge = sessionChallengeSchema.safeParse(
-      await this.fetchJson("/api/agent/v1/session/challenge", {
-        agentWallet: this.wallet.address,
-      }),
+    const challengeResponse = await this.fetchJson(
+      "/api/agent/v1/session/challenge",
+      { agentWallet: this.wallet.address },
     );
+    const challenge = sessionChallengeSchema.safeParse(challengeResponse.body);
     if (!challenge.success) {
-      throw new Error("Session challenge failed: malformed gateway response");
+      throw sessionFailure("challenge", challengeResponse);
     }
     const { message, nonce } = challenge.data.data;
 
     const signature = await this.wallet.signMessage(message);
 
-    const session = issuedSessionSchema.safeParse(
-      await this.fetchJson("/api/agent/v1/session", {
-        agentWallet: this.wallet.address,
-        nonce,
-        signature,
-      }),
-    );
+    const sessionResponse = await this.fetchJson("/api/agent/v1/session", {
+      agentWallet: this.wallet.address,
+      nonce,
+      signature,
+    });
+    const session = issuedSessionSchema.safeParse(sessionResponse.body);
     if (!session.success) {
-      throw new Error("Session issuance failed: malformed gateway response");
+      throw sessionFailure("issuance", sessionResponse);
     }
 
     this.token = session.data.data.token;
@@ -275,6 +326,15 @@ const sessionChallengeSchema = z
     data: z
       .object({ message: z.string().min(1), nonce: z.string().min(1) })
       .passthrough(),
+  })
+  .passthrough();
+
+const gatewayErrorSchema = z
+  .object({
+    ok: z.literal(false),
+    code: z.string().min(1),
+    message: z.string().optional(),
+    retryable: z.boolean().optional(),
   })
   .passthrough();
 
