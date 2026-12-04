@@ -141,8 +141,6 @@ export interface ClientConfig extends RunnerConfig {
   walletProvider: "local";
   agentPrivateKey: string;
   llmModel: string;
-  // Mainnet RPC for ENS reads; undefined uses viem's public default.
-  ensRpcUrl: string | undefined;
 }
 
 export function loadClientConfig({ needsLlm = true } = {}): ClientConfig {
@@ -170,7 +168,6 @@ export function loadClientConfig({ needsLlm = true } = {}): ClientConfig {
       ? Number(env.AGENT_MAX_FUNDING_SWAPS)
       : null,
     llmModel: common.llmModel ?? DEFAULT_CLIENT_LLM_MODEL,
-    ensRpcUrl: env.ENS_RPC_URL?.trim() || undefined,
   };
   if (!/^0x[0-9a-fA-F]{64}$/.test(config.agentPrivateKey)) {
     throw new Error(

@@ -12,3 +12,10 @@ export function createRedactor(secrets: Array<string | null | undefined>) {
       .replace(/("?(?:payment-signature|x-payment)"?\s*[:=]\s*"?)[A-Za-z0-9+/=]{16,}/gi, "$1[redacted]");
   };
 }
+
+const SECRET_ENV = ["AGENT_PRIVATE_KEY", "OPENROUTER_API_KEY", "ALCHEMY_API_KEY", "INFURA_API_KEY"];
+
+// RPC errors quote the request URL, which embeds the provider key.
+export function createClientRedactor(extra: Array<string | null | undefined> = []) {
+  return createRedactor([...extra, ...SECRET_ENV.map((name) => process.env[name])]);
+}

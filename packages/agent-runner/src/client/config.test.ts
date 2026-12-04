@@ -79,10 +79,8 @@ describe("loadClientConfig", () => {
   it("honours optional overrides", () => {
     process.env.P2E_GATEWAY_URL = "https://staging.example.test/";
     process.env.AGENT_LLM_MODEL = "openai/some-model";
-    process.env.ENS_RPC_URL = "https://eth.example.test";
     const config = loadClientConfig();
     expect(config.gatewayBaseUrl).toBe("https://staging.example.test");
     expect(config.llmModel).toBe("openai/some-model");
-    expect(config.ensRpcUrl).toBe("https://eth.example.test");
   });
 });

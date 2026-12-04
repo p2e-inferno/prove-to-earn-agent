@@ -4,18 +4,18 @@ import {
   type EnsReader,
   type IdentityStatus,
 } from "@p2e/agent-identity/ens";
+import { getClientRpcUrls, ETHEREUM_MAINNET_CHAIN_ID } from "@vendor/blockchain/rpc-config";
 import { createPublicClient, http, type PublicClient } from "viem";
 import { mainnet } from "viem/chains";
 
 export { discoverMcpEndpoint, type AgentIdentity, type EnsReader } from "@p2e/agent-identity/ens";
 
 // ENS always resolves from L1, whatever the execution chain.
-export function createEnsClient({
-  rpcUrl,
-}: { rpcUrl?: string } = {}): PublicClient {
+// Without a provider key, viem's public mainnet RPC serves the reads.
+export function createEnsClient(): PublicClient {
   return createPublicClient({
     chain: mainnet,
-    transport: http(rpcUrl || process.env.ENS_RPC_URL || undefined),
+    transport: http(getClientRpcUrls(ETHEREUM_MAINNET_CHAIN_ID)[0]),
   }) as PublicClient;
 }
 

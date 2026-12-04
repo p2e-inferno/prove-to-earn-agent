@@ -154,7 +154,7 @@ export async function startClient(
   const wallet = createLocalWallet(config);
   const address = wallet.address;
   const origin = new URL(config.gatewayBaseUrl).origin;
-  const ens = deps.ens ?? createEnsClient({ rpcUrl: config.ensRpcUrl });
+  const ens = deps.ens ?? createEnsClient();
 
   log("Signing in with the agent wallet");
   const bootstrap = new AgentSession(wallet, config);
