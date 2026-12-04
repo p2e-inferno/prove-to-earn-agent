@@ -158,3 +158,23 @@ describe("assertAgentNetwork", () => {
     );
   });
 });
+
+it("preflights ETH/USDC without vendor or UP infrastructure", async () => {
+  delete process.env.NEXT_PUBLIC_DG_VENDOR_ADDRESS;
+  await expect(assertAgentNetwork(wallet, config, true)).resolves.toEqual(
+    expect.any(Array),
+  );
+  expect(
+    readContract.mock.calls.some(
+      ([call]) =>
+        call.address?.toLowerCase() ===
+        "0xac27fa800955849d6d17cc8952ba9dd6eaa66187",
+    ),
+  ).toBe(false);
+});
+it("still rejects a wrong execution network for ETH/USDC", async () => {
+  getChainId.mockResolvedValue(1);
+  await expect(assertAgentNetwork(wallet, config, true)).rejects.toBeInstanceOf(
+    NetworkMismatchError,
+  );
+});

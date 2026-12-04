@@ -7,7 +7,7 @@ import {
   vendorSellAction,
 } from "./vendor";
 import { erc20TransferAction, ethTransferAction } from "./transfers";
-import { dailyCheckinAction, deployLockAction, gasDropAction } from "./quests";
+import { deployLockAction, gasDropAction } from "./quests";
 
 /**
  * Every on-chain capability this agent has, and nothing else.
@@ -27,7 +27,7 @@ export const AGENT_ACTIONS: readonly BoundAction[] = [
   bindAction(ethTransferAction),
   bindAction(erc20TransferAction),
   bindAction(deployLockAction),
-  bindAction(dailyCheckinAction),
+  // daily_checkin is unregistered: its verifier needs a check-in attestation the agent wallet cannot create.
   bindAction(gasDropAction),
 ];
 

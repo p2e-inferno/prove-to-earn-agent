@@ -12,6 +12,7 @@ process.env.NEXT_PUBLIC_DG_VENDOR_ADDRESS =
   "0x45adA67dc9a5fb49c5f1A88f0ff83fb0550b3A82";
 
 import {
+  readVendorSaleState,
   vendorBuyAction,
   vendorLevelUpAction,
   vendorLightUpAction,
@@ -25,6 +26,7 @@ const readContract = jest.fn();
 const sendTransaction = jest.fn();
 const getBalance = jest.fn();
 const getBlockNumber = jest.fn();
+const getBlock = jest.fn();
 const waitForReceipt = jest.fn();
 
 // The vendor's base token is UP, and `readBalances` reads UP at its canonical
@@ -37,6 +39,7 @@ let points = 0n;
 let fuel = 0n;
 let paused = false;
 let hasValidKey = true;
+let vendorBaseToken: string = BASE_TOKEN;
 const requestedStages: number[] = [];
 /** ERC-20 balances keyed by token address, so each asset can be starved alone. */
 let tokenBalances: Record<string, bigint> = {};
@@ -49,6 +52,7 @@ const ctx = {
       readContract,
       getBalance,
       getBlockNumber,
+      getBlock,
     },
     sendTransaction: (...args: unknown[]) => sendTransaction(...args),
     waitForReceipt: (...args: unknown[]) => waitForReceipt(...args),
@@ -65,6 +69,7 @@ beforeEach(() => {
   fuel = 0n;
   paused = false;
   hasValidKey = true;
+  vendorBaseToken = BASE_TOKEN;
   requestedStages.length = 0;
   tokenBalances = {
     [BASE_TOKEN.toLowerCase()]: 1_000_000n,
@@ -75,6 +80,7 @@ beforeEach(() => {
   waitForReceipt.mockResolvedValue({ status: "success" });
   getBalance.mockResolvedValue(10n ** 18n);
   getBlockNumber.mockResolvedValue(123n);
+  getBlock.mockResolvedValue({ timestamp: 1_000n });
   ensureAllowance.mockResolvedValue([
     { step: "erc20-spender", txHash: `0x${"22".repeat(32)}` },
   ]);
@@ -90,7 +96,14 @@ beforeEach(() => {
     }) => {
       switch (functionName) {
         case "getTokenConfig":
-          return { baseToken: BASE_TOKEN, swapToken: SWAP_TOKEN };
+          return { baseToken: vendorBaseToken, swapToken: SWAP_TOKEN };
+        case "getStageConstants":
+          return {
+            maxSellCooldown: 1n,
+            dailyWindow: 86_400n,
+            minBuyAmount: 1n,
+            minSellAmount: 1n,
+          };
         case "getFeeConfig":
           return { buyFeeBps: 100n, sellFeeBps: 200n };
         case "getExchangeRate":
@@ -113,11 +126,37 @@ beforeEach(() => {
           return hasValidKey;
         case "balanceOf":
           return tokenBalances[String(address).toLowerCase()] ?? 0n;
+        case "decimals":
+          return 18;
         default:
           throw new Error(`Unstubbed read: ${functionName}`);
       }
     },
   );
+});
+
+describe("readVendorSaleState", () => {
+  it("reads what the sale planner needs without pinning a block", async () => {
+    const state = await readVendorSaleState(ctx.wallet);
+
+    expect(state?.timestamp).toBe(1_000n);
+    expect(state?.vendor).toMatchObject({
+      member: true,
+      paused: false,
+      liquidity: 1_000_000n,
+      constants: { minSellAmount: 1n },
+      stage: { qualifyingBuyThreshold: 1000n },
+    });
+    for (const [request] of readContract.mock.calls) {
+      expect(request).not.toHaveProperty("blockNumber");
+    }
+  });
+
+  it("refuses a vendor that is not priced in UP", async () => {
+    vendorBaseToken = SWAP_TOKEN;
+
+    await expect(readVendorSaleState(ctx.wallet)).resolves.toBeNull();
+  });
 });
 
 const buy = { amountRaw: "1000" };
@@ -328,9 +367,51 @@ describe("task config parsing", () => {
     expect(vendorLevelUpAction.parseTaskConfig({ target_stage: "2" })).toEqual({
       targetStage: 2,
     });
-    expect(vendorLevelUpAction.parseTaskConfig({})).toEqual({
-      targetStage: null,
-    });
+  });
+
+  it.each([
+    [{}, 1],
+    [{ target_stage: 0 }, 1],
+    [{ target_stage: "0" }, 1],
+    [{ target_stage: "" }, 1],
+    [{ target_stage: 1 }, 1],
+    [{ target_stage: 2 }, 2],
+  ])(
+    "targets the stage the verifier requires for %p",
+    (config, targetStage) => {
+      expect(vendorLevelUpAction.parseTaskConfig(config)).toEqual({
+        targetStage,
+      });
+    },
+  );
+
+  it.each([1, 2])(
+    "neither upgrades nor blocks an unset target at stage %i, which the verifier accepts",
+    async (current) => {
+      stage = current;
+      const input = vendorLevelUpAction.parseTaskConfig({});
+
+      const analysis = await vendorLevelUpAction.analyze(ctx, input);
+      const result = await vendorLevelUpAction.execute(ctx, input);
+
+      expect(analysis.executableNow).toBe(true);
+      expect(analysis.blockers).toEqual([]);
+      expect(result.status).toBe("confirmed");
+      expect(resultTxHash(result)).toBeNull();
+      expect(sendTransaction).not.toHaveBeenCalled();
+    },
+  );
+
+  it("upgrades a stage-0 wallet for a target of 0, which the verifier reads as 1", async () => {
+    points = 1000n;
+    fuel = 1000n;
+
+    await vendorLevelUpAction.execute(
+      ctx,
+      vendorLevelUpAction.parseTaskConfig({ target_stage: 0 }),
+    );
+
+    expect(sendTransaction).toHaveBeenCalledTimes(1);
   });
 });
 

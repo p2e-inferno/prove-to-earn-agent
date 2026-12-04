@@ -11,7 +11,12 @@
     "strict": true,
     "noEmit": true,
     "baseUrl": "../..",
-    "paths": { "@/*": ["./*"], "@p2e/*": ["./packages/*/src"] }
+    "paths": {
+      "@/*": ["./*"],
+      "@vendor/*": ["./src/vendor/*"],
+      "@adapters/*": ["./src/adapters/*"],
+      "@p2e/*": ["./packages/*/src"]
+    }
   },
   "ts-node": {
     "transpileOnly": true,

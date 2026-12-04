@@ -4,6 +4,7 @@ import type { AIConversationMessage, AIToolDefinition } from "@vendor/ai-types";
 import {
   actionCandidateSchema,
   actionResultSchema,
+  questTaskId,
   type ActionCandidate,
   type ActionResult,
 } from "./actions/types";
@@ -20,9 +21,20 @@ const ownerArgsSchema = z
   })
   .strict();
 
+/** The figures behind a question, kept as text so they survive every store and can be quoted to the owner. */
+export type OwnerQuestionFacts = Record<string, string>;
+
 export interface OwnerQuestion {
   question: string;
   blockedTaskId: string | null;
+  facts?: OwnerQuestionFacts;
+}
+
+// A time already in the owner's zone or an address to fund cannot be paraphrased, so any rewording must quote it.
+export function mustQuote(facts: OwnerQuestionFacts | undefined): string[] {
+  return Object.entries(facts ?? {})
+    .filter(([key, value]) => /(?:Local|Address)$/.test(key) && value)
+    .map(([, value]) => value);
 }
 
 export interface PlannerExecution {
@@ -57,6 +69,7 @@ export interface PlannerResult {
   /** Carried out so the run can report why it stopped, not just that it did. */
   ownerBlockers: CandidateObservation["ownerBlockers"];
   fatalBlockers: CandidateObservation["fatalBlockers"];
+  timeBlockers: NonNullable<CandidateObservation["timeBlockers"]>;
   stopCode?: string;
 }
 
@@ -111,7 +124,8 @@ const systemPrompt = [
   "You operate a bounded Base-mainnet quest agent.",
   "Call observe_run before choosing an action.",
   "You may execute only a candidateId from the latest observation.",
-  "Prefer quest actions that also unlock later tasks, then lower normalized cost.",
+  "Before any quest task, execute a candidate that restores ETH or USDC the run is short of.",
+  "Then prefer quest actions that also unlock later tasks, then lower normalized cost.",
   "Never invent amounts, addresses, routes, calldata, tools, or candidate IDs.",
   "Execute one candidate at a time and observe again after every state change.",
   "Use ask_owner only when the observation has no safe candidate for an owner blocker.",
@@ -149,6 +163,7 @@ export async function planAndExecute(
   let latest: CandidateObservation | null = null;
   let ownerBlockers: CandidateObservation["ownerBlockers"] = [];
   let fatalBlockers: CandidateObservation["fatalBlockers"] = [];
+  let timeBlockers: PlannerResult["timeBlockers"] = [];
   let stopCode: string | undefined;
   let stopForOwner = false;
   const executedCandidateIds = new Set<string>();
@@ -160,6 +175,7 @@ export async function planAndExecute(
     const observation = await deps.observe();
     ownerBlockers = observation.ownerBlockers;
     fatalBlockers = observation.fatalBlockers;
+    timeBlockers = observation.timeBlockers ?? [];
     return observation;
   };
 
@@ -177,10 +193,7 @@ export async function planAndExecute(
       stopForOwner = true;
       const question = {
         question: execution.result.message,
-        blockedTaskId:
-          candidate.purpose.kind === "quest_task"
-            ? candidate.purpose.taskId
-            : candidate.purpose.forTaskId,
+        blockedTaskId: questTaskId(candidate.purpose),
       };
       questions.push(question);
       await deps.askOwner?.(question);
@@ -198,6 +211,7 @@ export async function planAndExecute(
     planned: actions.length > 0 || questions.length > 0,
     ownerBlockers,
     fatalBlockers,
+    timeBlockers,
     stopCode,
   });
 
@@ -234,7 +248,8 @@ export async function planAndExecute(
     },
   ];
 
-  for (let step = 0; step < MAX_STEPS; step += 1) {
+  let step = 0;
+  for (; step < MAX_STEPS; step += 1) {
     const result = await chatCompletion({
       messages,
       model: deps.config.llmModel,
@@ -246,6 +261,10 @@ export async function planAndExecute(
       maxTokens: 700,
       signal: AbortSignal.timeout(45_000),
     });
+    if (!result.success && result.code === "AI_MODEL_NOT_FOUND") {
+      stopCode = "PLANNER_MODEL_NOT_FOUND";
+      break;
+    }
     // `finishReason` alone does not narrow the union: the text variant declares
     // it too, so the tool-call fields are only present behind an `in` check.
     if (
@@ -348,6 +367,7 @@ export async function planAndExecute(
     });
     if (stopForOwner || actions.length >= maxStateChanges) break;
   }
+  if (step === MAX_STEPS) stopCode = "PLANNER_STEP_LIMIT";
 
   return result();
 }

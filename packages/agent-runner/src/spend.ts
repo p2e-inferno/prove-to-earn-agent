@@ -13,6 +13,20 @@ export const runSpendSchema = z
     fundingSwaps: z.number().int().nonnegative(),
     paidCalls: z.number().int().nonnegative(),
     discountedCalls: z.number().int().nonnegative().default(0),
+    // Signed payments whose settlement is not yet known; not counted in apiSpent.
+    unresolvedPayments: z
+      .array(
+        z
+          .object({
+            idempotencyKey: z.string().min(1).max(200),
+            amountRaw: z.string().regex(/^\d+$/),
+            savedAmountRaw: z.string().regex(/^\d+$/).optional(),
+            discounted: z.boolean(),
+          })
+          .strict(),
+      )
+      .max(32)
+      .optional(),
     guards: z
       .object({
         maxFundingSwaps: z.number().int().min(0).max(32).nullable(),

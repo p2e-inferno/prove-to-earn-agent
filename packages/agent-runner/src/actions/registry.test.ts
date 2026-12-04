@@ -55,6 +55,22 @@ describe("agent action registry", () => {
     }
   });
 
+  it.each([
+    ["vendor_buy", true],
+    ["vendor_sell", true],
+    ["vendor_light_up", true],
+    ["vendor_level_up", true],
+    ["deploy_lock", true],
+    ["uniswap_swap", true],
+    ["daily_checkin", false],
+    ["wavezstation_purchase", false],
+  ])(
+    "registers Daily Quest task type %s only if the agent can satisfy it: %p",
+    (taskType, runnable) => {
+      expect(Boolean(actionForTaskType(taskType))).toBe(runnable);
+    },
+  );
+
   describe("input parsing", () => {
     it.each([
       ["vendor_buy", {}],

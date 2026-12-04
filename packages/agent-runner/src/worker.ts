@@ -2,11 +2,27 @@ import { randomUUID } from "crypto";
 import { z } from "zod";
 import { AgentSession } from "./session";
 import { assertAgentNetwork } from "./network";
-import { runDailyQuest, type RunReport } from "./run";
-import { parseRunSpend } from "./spend";
-import type { ActionTimelineEntry } from "./brain";
+import {
+  canonicalReportPayload,
+  publishReport,
+  reportFromCanonicalPayload,
+  runDailyQuest,
+  type CanonicalReportPayload,
+  type EstablishedCompletion,
+  type RunReport,
+  type ClaimAttestationSignature,
+} from "./run";
+import { parseRunSpend, type RunSpend } from "./spend";
+import { assetAmount } from "./actions/types";
+import {
+  narrateRun,
+  type ActionTimelineEntry,
+  type RunFacts,
+  type TaskOutcome,
+} from "./brain";
+import { issuedKeyTxHash, parseQuestCompletion } from "./completion";
 import type { AgentWallet, TransactionLifecycle } from "./wallet";
-import type { X402PaymentLifecycle } from "./paid-fetch";
+import type { UncertainPayment, X402PaymentLifecycle } from "./paid-fetch";
 import type { RunnerConfig } from "./config";
 
 /** Immediate in-process retries before the failure is persisted for later. */
@@ -74,19 +90,34 @@ export interface WorkerOptions {
   signal?: AbortSignal;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
+  /**
+   * Overrides the session `AgentWorker` otherwise constructs itself.
+   * Production never sets this — it exists so a crash/retry test can wrap
+   * the real session and inject a deterministic failure right after a
+   * specific gateway call durably lands, without touching any other
+   * production code path. Inert when unset.
+   */
+  session?: AgentSession;
   requiredExecutionMode?: "owner_invoked" | "scheduled";
   decisionAuthority?: "platform_chat" | "delegated_client";
   commandId?: string;
   transactionLifecycle?(input: {
     candidate: import("./actions/types").ActionCandidate;
     transactionIndex: number;
+    onEffectReserved: (effectId: string) => Promise<void>;
     executionId: string;
     delegatedSelection: {
       frameId: string;
       fingerprint: string;
     };
   }): TransactionLifecycle;
+  transactionRecovery?(input: {
+    executionId: string;
+  }): NonNullable<import("./run").RunOptions["transactionRecovery"]>;
   paymentLifecycle?(executionId: string): X402PaymentLifecycle;
+  onHeartbeat?(input: { executionId: string }): Promise<void>;
+  onQuestStarted?(input: { executionId: string }): Promise<void>;
+  onQuestStartRequested?(input: { executionId: string }): Promise<void>;
 }
 
 export interface WorkerCycle {
@@ -105,10 +136,21 @@ export interface WorkerCycle {
   report?: RunReport;
   failureClass?: FailureClass;
   detail?: string;
+  code?: string;
 }
 
 const defaultSleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Exact codes that need the owner, matched before any pattern can mistake them for transient faults. */
+const OWNER_REQUIRED_CODES = new Set([
+  "ATTESTATION_SIGNATURE_INVALID",
+  "OWNER_PREREQUISITE_UNAVAILABLE",
+  "VENDOR_PAUSED",
+  "VENDOR_SALE_LIMIT_REACHED",
+  "PLANNER_STEP_LIMIT",
+  "RUN_INCOMPLETE",
+]);
 
 /**
  * Where a failure goes next.
@@ -118,15 +160,15 @@ const defaultSleep = (ms: number) =>
  * fatal one must never be retried at all. Collapsing them is how a worker
  * either burns gas in a loop or silently abandons recoverable work.
  */
+const TRANSIENT_CODE =
+  /TIMEOUT|RATE_LIMIT|UNREACHABLE|TRANSPORT|UNAVAILABLE|CONTENTION|IN_FLIGHT|LEASE/;
+
 export function classifyFailure(code: string | undefined): FailureClass {
   if (!code) return "retryable";
   const normalized = code.toUpperCase();
+  if (OWNER_REQUIRED_CODES.has(normalized)) return "owner_required";
 
-  if (
-    /TIMEOUT|RATE_LIMIT|UNREACHABLE|TRANSPORT|UNAVAILABLE|CONTENTION|IN_FLIGHT|LEASE/.test(
-      normalized,
-    )
-  ) {
+  if (TRANSIENT_CODE.test(normalized)) {
     return "retryable";
   }
   if (/APPROVAL_FAILED/.test(normalized)) {
@@ -136,14 +178,14 @@ export function classifyFailure(code: string | undefined): FailureClass {
     return "time_dependent";
   }
   if (
-    /KEYHOLDER|OWNER|SELECTION_REQUIRED|CHECKIN_NOT_FOUND|ADDRESS_MISMATCH|INSUFFICIENT_(?:FUNDS|UP|DG|USDC|ETH)|TRIAL_EXHAUSTED|FUNDING|NOT_OWNED|PAYMENT_RECONCILIATION/.test(
+    /KEYHOLDER|OWNER|SELECTION_REQUIRED|DECISION_REQUIRED|CHECKIN_NOT_FOUND|ADDRESS_MISMATCH|INSUFFICIENT_(?:FUNDS|UP|DG|USDC|ETH)|TRIAL_EXHAUSTED|INELIGIBLE|ACCOUNT_FLAGGED|FUNDING|NOT_OWNED|PAYMENT_RECONCILIATION/.test(
       normalized,
     )
   ) {
     return "owner_required";
   }
   if (
-    /X402_(?:PAYMENT_)?VALIDATION_FAILED|X402_(?:CONFIGURATION|PAYER)_MISMATCH|UNSUPPORTED|INVALID|NOT_FOUND|ALREADY_SELECTED|NOTHING_EXECUTABLE|REVOKED|EXPIRED|FORBIDDEN/.test(
+    /GATEWAY_MISCONFIGURED|X402_(?:PAYMENT_)?VALIDATION_FAILED|X402_(?:CONFIGURATION|PAYER)_MISMATCH|DAILY_QUEST_WALLET_MISMATCH|REWARD_WALLET_MISMATCH|RUN_CLOSED|RUN_CANCELLED|UNSUPPORTED|INVALID|NOT_FOUND|ALREADY_SELECTED|NOTHING_EXECUTABLE|REVOKED|EXPIRED|FORBIDDEN/.test(
       normalized,
     )
   ) {
@@ -159,6 +201,204 @@ export function retryDelayMs(attempt: number): number {
     PERSISTED_RETRY_BASE_MS * 2 ** exponent,
     PERSISTED_RETRY_CAP_MS,
   );
+}
+
+const REPORT_PUBLICATION_FAILED = "REPORT_PUBLICATION_FAILED";
+
+// The exact payload and identity of a completed run's report that has not been saved yet.
+interface PendingReport {
+  payload: CanonicalReportPayload;
+  attemptVersion: number;
+  attempts: number;
+}
+
+function pendingReportOf(value: unknown): PendingReport | null {
+  if (!value || typeof value !== "object") return null;
+  const pending = value as Partial<PendingReport>;
+  return pending.payload &&
+    typeof pending.payload === "object" &&
+    Number.isInteger(pending.attemptVersion)
+    ? {
+        payload: pending.payload,
+        attemptVersion: Number(pending.attemptVersion),
+        attempts: Number(pending.attempts ?? 0),
+      }
+    : null;
+}
+
+function establishedCompletionOf(
+  value: unknown,
+  runId: string,
+): EstablishedCompletion | undefined {
+  const completion = value as Partial<EstablishedCompletion> | null;
+  return completion?.runId === runId
+    ? (completion as EstablishedCompletion)
+    : undefined;
+}
+
+// Only a failure the completion service may still answer differently is worth finalizing again.
+function finalizeRecoverable(call: {
+  status: number;
+  code?: string;
+  retryable?: boolean;
+}): boolean {
+  if (call.status === 0 || call.status >= 500 || call.retryable === true) {
+    return true;
+  }
+  return Boolean(call.code) && TRANSIENT_CODE.test(call.code!.toUpperCase());
+}
+
+interface FinalizeCall {
+  paid: boolean;
+  discounted: boolean;
+  paidAmountRaw?: string;
+  savedAmountRaw?: string;
+}
+
+function finalizeCallOf(value: unknown): FinalizeCall {
+  const call = (value ?? {}) as Partial<FinalizeCall>;
+  return {
+    paid: call.paid === true,
+    discounted: call.discounted === true,
+    ...(typeof call.paidAmountRaw === "string"
+      ? { paidAmountRaw: call.paidAmountRaw }
+      : {}),
+    ...(typeof call.savedAmountRaw === "string"
+      ? { savedAmountRaw: call.savedAmountRaw }
+      : {}),
+  };
+}
+
+function unfinalizedDetail(
+  code: string,
+  detail: string | null,
+  rawTasks: unknown,
+  keyTxHash: string | null = null,
+): string {
+  const tasks = Array.isArray(rawTasks) ? (rawTasks as TaskOutcome[]) : [];
+  const credited = tasks.some((task) => task.status === "claimed");
+  const unpaid = tasks
+    .filter((task) => task.status === "reward_pending")
+    .map((task) => task.title);
+  const reason =
+    code === "RUN_CLOSED"
+      ? "The Daily Quest closed before its completion could be recorded"
+      : `The platform did not record the quest's completion${detail ? ` (${detail})` : ""}`;
+  return [
+    keyTxHash
+      ? `The completion key was issued (transaction ${keyTxHash}), but the completion bonus was not awarded${detail ? ` (${detail})` : ""}.`
+      : `${reason}, so no completion key or bonus was issued.`,
+    credited ? "Task rewards already credited stay credited." : null,
+    unpaid.length
+      ? `The reward for ${unpaid.join(", ")} was never confirmed as paid.`
+      : null,
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+function withUnresolvedPayments(
+  spend: RunSpend,
+  unresolved: UncertainPayment[],
+): RunSpend {
+  const { unresolvedPayments: _previous, ...rest } = spend;
+  return unresolved.length ? { ...rest, unresolvedPayments: unresolved } : rest;
+}
+
+function priorReportOf(
+  checkpoint: Record<string, unknown>,
+): Partial<CanonicalReportPayload> | null {
+  return checkpoint.reportPayload &&
+    typeof checkpoint.reportPayload === "object"
+    ? (checkpoint.reportPayload as Partial<CanonicalReportPayload>)
+    : null;
+}
+
+function finalizeBaseSpend(
+  checkpoint: Record<string, unknown>,
+  report?: RunReport,
+): RunSpend | null {
+  return (
+    report?.spend ??
+    parseRunSpend(checkpoint.spend) ??
+    parseRunSpend(priorReportOf(checkpoint)?.spend)
+  );
+}
+
+/** The decision cycle's facts, with the completion the platform confirmed and the call that confirmed it. */
+function finalizedFacts(
+  runId: string,
+  checkpoint: Record<string, unknown>,
+  evidence: EstablishedCompletion,
+  call: FinalizeCall,
+  wallet: AgentWallet,
+  report?: RunReport,
+): RunFacts {
+  const prior = priorReportOf(checkpoint);
+  const priorSpend =
+    parseRunSpend(checkpoint.spend) ??
+    report?.spend ??
+    parseRunSpend(prior?.spend);
+  const spend = priorSpend
+    ? {
+        ...priorSpend,
+        paidCalls: priorSpend.paidCalls + (call.paid ? 1 : 0),
+        discountedCalls: priorSpend.discountedCalls + (call.discounted ? 1 : 0),
+        apiSpent: assetAmount(
+          "USDC",
+          BigInt(priorSpend.apiSpent.raw) + BigInt(call.paidAmountRaw ?? "0"),
+          6,
+          null,
+        ),
+        ...(priorSpend.apiSaved || call.savedAmountRaw
+          ? {
+              apiSaved: assetAmount(
+                "USDC",
+                BigInt(priorSpend.apiSaved?.raw ?? "0") +
+                  BigInt(call.savedAmountRaw ?? "0"),
+                6,
+                null,
+              ),
+            }
+          : {}),
+      }
+    : undefined;
+  const tasks =
+    report?.tasks ??
+    prior?.tasks ??
+    (Array.isArray(checkpoint.tasks)
+      ? (checkpoint.tasks as TaskOutcome[])
+      : []);
+  const actionTimeline =
+    report?.actionTimeline ??
+    prior?.actions ??
+    (Array.isArray(checkpoint.actionTimeline)
+      ? (checkpoint.actionTimeline as ActionTimelineEntry[])
+      : undefined);
+  return {
+    runId,
+    questTitle: report?.questTitle ?? evidence.questTitle,
+    agentAddress: wallet.address,
+    walletProvider: wallet.provider,
+    tasks,
+    questCompleted: true,
+    keyTxHash: evidence.transactionHash,
+    completion: {
+      bonusAmount: evidence.completionBonusGranted,
+      rewardWallet: evidence.rewardWallet,
+      ...(evidence.completionBonusWithheld
+        ? { bonusWithheld: true as const }
+        : {}),
+    },
+    totalPaidCalls:
+      (report?.totalPaidCalls ?? prior?.paidCalls ?? 0) + (call.paid ? 1 : 0),
+    discountedCalls:
+      (report?.discountedCalls ?? prior?.discountedCalls ?? 0) +
+      (call.discounted ? 1 : 0),
+    runEndsAt: report?.runEndsAt ?? evidence.runEndsAt,
+    ...(actionTimeline?.length ? { actionTimeline } : {}),
+    ...(spend ? { spend } : {}),
+  };
 }
 
 function statusForFailure(failure: FailureClass): ExecutionStatus {
@@ -189,14 +429,18 @@ export class AgentWorker {
     private readonly config: RunnerConfig,
     private readonly options: WorkerOptions = {},
   ) {
-    this.session = new AgentSession(wallet, config);
+    this.session = options.session ?? new AgentSession(wallet, config);
     this.sleep = options.sleep ?? defaultSleep;
     this.now = options.now ?? Date.now;
   }
 
   /** Startup gate: nothing runs until the chain is the one we think it is. */
   async preflight(): Promise<void> {
-    await assertAgentNetwork(this.wallet, this.config);
+    await assertAgentNetwork(
+      this.wallet,
+      this.config,
+      this.config.walletProvider === "local",
+    );
     if (this.options.requiredExecutionMode) {
       const mode = await this.session.executionMode();
       if (mode !== this.options.requiredExecutionMode) {
@@ -227,6 +471,7 @@ export class AgentWorker {
         runId,
         failureClass: classifyFailure(response.code),
         detail: response.message,
+        ...(response.code ? { code: response.code } : {}),
       };
     }
 
@@ -245,7 +490,20 @@ export class AgentWorker {
     const data = parsed.data;
     if (data.outcome === "busy") return { outcome: "busy", runId };
     if (data.outcome === "forbidden") return { outcome: "forbidden", runId };
-    if (data.outcome === "terminal") return { outcome: "terminal", runId };
+    if (data.outcome === "terminal") {
+      const kept =
+        data.status === "completed" && data.execution_id
+          ? pendingReportOf(data.checkpoint?.pendingReport)
+          : null;
+      // A report kept when its run closed is delivered under its original identity, never re-narrated.
+      if (kept) {
+        await publishReport(this.session, kept.payload, {
+          executionId: data.execution_id,
+          attemptVersion: kept.attemptVersion,
+        });
+      }
+      return { outcome: "terminal", runId };
+    }
     // Backed off, or waiting on its owner. The server owns that decision so
     // every worker honours it identically.
     if (data.outcome === "waiting") return { outcome: "waiting", runId };
@@ -363,21 +621,39 @@ export class AgentWorker {
     // unblocked, and leaving it in the checkpoint would replay it every cycle.
     const { ownerResolution, delegatedSelection, ...carried } =
       lease.checkpoint;
-    if (ownerResolution === "retry" && Array.isArray(carried.actionTimeline)) {
-      carried.actionTimeline = (
-        carried.actionTimeline as ActionTimelineEntry[]
-      ).filter(
-        (entry) => entry.status !== "broadcasting" || Boolean(entry.txHash),
-      );
-    }
     lease.checkpoint = carried;
 
     const attempts = Number(carried.attempts ?? 0);
+    // The report's own identity (see publishReport in run.ts), separate from
+    // `attempts` above: `attempts` deliberately does not advance across a
+    // CYCLE_BOUND_REACHED continuation (it drives retry backoff, and a
+    // continuation is not a failure), so two genuinely different reports —
+    // this cycle's and the next continuation's — would collide on it. This
+    // counter advances on every terminal checkpoint that carries a report,
+    // continuation included, and — like `attempts` — is only advanced by
+    // this function's own terminal checkpoint below, never by
+    // lease.stateVersion, which also bumps on a resumed cycle's harmless
+    // re-hydration of an already-confirmed candidate and would make a
+    // retry's publish disagree with the crashed attempt's.
+    const cycleSeq = Number(carried.cycleSeq ?? 0);
     this.startRenewal(runId, lease);
+
+    // A completed run whose report is not yet saved only needs that report delivered.
+    const pendingReport = pendingReportOf(carried.pendingReport);
+    if (pendingReport) {
+      try {
+        return await this.deliverReport(runId, lease, carried, pendingReport);
+      } finally {
+        this.stopRenewal();
+      }
+    }
 
     // The owner chose to stop retrying and take what the run has. Finalizing
     // secures the completion key; the unresolved reward stays recovery state.
-    if (ownerResolution === "finalize") {
+    if (
+      ownerResolution === "finalize" ||
+      carried.finalizationPending === true
+    ) {
       try {
         return await this.finalize(runId, lease, carried);
       } finally {
@@ -388,6 +664,7 @@ export class AgentWorker {
     try {
       let report: RunReport | null = null;
       let lastError: unknown = null;
+      let unsavedCompletedReport: CanonicalReportPayload | null = null;
 
       // Immediate retries cover a blip; anything past them is persisted so the
       // wait survives this process rather than being held in memory.
@@ -399,10 +676,34 @@ export class AgentWorker {
         try {
           report = await runDailyQuest(this.wallet, this.config, {
             runId,
+            ...(typeof ownerResolution === "string" ? { ownerResolution } : {}),
+            executionId: lease.executionId,
+            attemptVersion: cycleSeq,
             restoredTimeline: Array.isArray(carried.actionTimeline)
               ? (carried.actionTimeline as ActionTimelineEntry[])
               : [],
             restoredSpend: parseRunSpend(carried.spend) ?? undefined,
+            restoredTaskOutcomes: Array.isArray(carried.tasks)
+              ? (carried.tasks as TaskOutcome[])
+              : [],
+            restoredClaimSignatures:
+              carried.claimSignatures &&
+              typeof carried.claimSignatures === "object"
+                ? (carried.claimSignatures as Record<
+                    string,
+                    ClaimAttestationSignature
+                  >)
+                : {},
+            restoredReportPayload:
+              carried.reportPayload &&
+              Number(carried.reportPayloadCycleSeq) === cycleSeq &&
+              typeof carried.reportPayload === "object"
+                ? (carried.reportPayload as import("./run").CanonicalReportPayload)
+                : undefined,
+            restoredCompletion: establishedCompletionOf(
+              carried.completionEvidence,
+              runId,
+            ),
             decisionAuthority: this.options.decisionAuthority,
             ...(this.options.paymentLifecycle ? { session: this.session } : {}),
             ...(delegatedSelection && typeof delegatedSelection === "object"
@@ -421,10 +722,12 @@ export class AgentWorker {
                   transactionLifecycle: (
                     candidate: import("./actions/types").ActionCandidate,
                     transactionIndex: number,
+                    onEffectReserved: (effectId: string) => Promise<void>,
                   ) =>
                     this.options.transactionLifecycle!({
                       candidate,
                       transactionIndex,
+                      onEffectReserved,
                       executionId: lease.executionId,
                       delegatedSelection: delegatedSelection as {
                         frameId: string;
@@ -433,7 +736,21 @@ export class AgentWorker {
                     }),
                 }
               : {}),
-            onProgress: async ({ actionTimeline, spend }) => {
+            ...(this.options.transactionRecovery
+              ? {
+                  transactionRecovery: this.options.transactionRecovery({
+                    executionId: lease.executionId,
+                  }),
+                }
+              : {}),
+            onProgress: async ({
+              actionTimeline,
+              spend,
+              tasks,
+              claimSignatures,
+              reportPayload,
+              completion,
+            }) => {
               const retainKnownHash = () => {
                 if (actionTimeline.at(-1)?.txHash) {
                   carried.actionTimeline = actionTimeline;
@@ -443,10 +760,27 @@ export class AgentWorker {
               try {
                 saved = await this.checkpoint(runId, lease, {
                   status: "running",
-                  checkpoint: { ...carried, actionTimeline, spend },
+                  checkpoint: {
+                    ...carried,
+                    actionTimeline,
+                    spend,
+                    ...(tasks ? { tasks } : {}),
+                    ...(claimSignatures ? { claimSignatures } : {}),
+                    ...(reportPayload ? { reportPayload } : {}),
+                    ...(reportPayload
+                      ? { reportPayloadCycleSeq: cycleSeq }
+                      : {}),
+                    ...(completion ? { completionEvidence: completion } : {}),
+                  },
                 });
               } catch (error) {
                 retainKnownHash();
+                if (
+                  reportPayload &&
+                  establishedCompletionOf(carried.completionEvidence, runId)
+                ) {
+                  unsavedCompletedReport = reportPayload;
+                }
                 throw error;
               }
               if (!saved) {
@@ -455,15 +789,59 @@ export class AgentWorker {
               }
               carried.actionTimeline = actionTimeline;
               carried.spend = spend;
+              if (tasks) carried.tasks = tasks;
+              if (claimSignatures) carried.claimSignatures = claimSignatures;
+              if (reportPayload) {
+                carried.reportPayload = reportPayload;
+                carried.reportPayloadCycleSeq = cycleSeq;
+              }
+              if (completion) carried.completionEvidence = completion;
+              await this.options.onHeartbeat?.({
+                executionId: lease.executionId,
+              });
+            },
+            onQuestStarted: async () => {
+              // Every cycle re-enters the run idempotently; the owner is told once per command.
+              const announcedFor = this.options.commandId ?? "standalone";
+              if (carried.questStartAnnouncedFor === announcedFor) return;
+              await this.options.onQuestStarted?.({
+                executionId: lease.executionId,
+              });
+              carried.questStartAnnouncedFor = announcedFor;
+            },
+            onQuestStartRequested: async () => {
+              await this.options.onQuestStartRequested?.({
+                executionId: lease.executionId,
+              });
             },
           });
           break;
         } catch (error) {
           lastError = error;
           const delay = IMMEDIATE_RETRY_MS[attempt];
-          if (delay === undefined) break;
+          if (delay === undefined || unsavedCompletedReport) break;
           await this.sleep(delay);
         }
+      }
+
+      if (
+        !report &&
+        unsavedCompletedReport &&
+        (await this.closedAsCompleted(runId, lease))
+      ) {
+        await this.publishOrRetain(runId, lease.executionId, {
+          payload: unsavedCompletedReport,
+          attemptVersion: cycleSeq,
+          attempts: 0,
+        });
+        return {
+          outcome: "ran",
+          runId,
+          report: reportFromCanonicalPayload(
+            unsavedCompletedReport,
+            this.wallet,
+          ),
+        };
       }
 
       if (!report) {
@@ -489,10 +867,15 @@ export class AgentWorker {
 
       const boundedContinuation =
         !report.succeeded && report.blockingCode === "CYCLE_BOUND_REACHED";
+      const terminalSuccess =
+        report.succeeded && report.questCompleted === true;
+      const failureCode =
+        report.blockingCode ??
+        (report.succeeded ? "RUN_INCOMPLETE" : undefined);
       const failure =
-        report.succeeded || boundedContinuation
+        terminalSuccess || boundedContinuation
           ? null
-          : classifyFailure(report.blockingCode);
+          : classifyFailure(failureCode);
 
       // Confirmed work is never discarded by a later failure: the checkpoint
       // records what landed, and only the unfinished part is retried.
@@ -502,6 +885,7 @@ export class AgentWorker {
           failure && failure !== "fatal" && !boundedContinuation
             ? attempts + 1
             : attempts,
+        cycleSeq: cycleSeq + 1,
         questCompleted: report.questCompleted,
         settledTaskIds: report.tasks
           .filter((task) => task.status === "claimed")
@@ -511,6 +895,7 @@ export class AgentWorker {
           .map((task) => task.taskId),
         actionTimeline: report.actionTimeline ?? [],
         lastRunAt: this.now(),
+        ...(report.runEndsAt ? { runEndsAt: report.runEndsAt } : {}),
       };
 
       if (boundedContinuation) {
@@ -525,6 +910,25 @@ export class AgentWorker {
       }
 
       if (!failure) {
+        // The completion stands whether or not its report was saved; only the delivery is retried.
+        if (report.reportPublished === false) {
+          return this.deliveryPending(
+            runId,
+            lease,
+            checkpoint,
+            {
+              payload:
+                Number(carried.reportPayloadCycleSeq) === cycleSeq &&
+                carried.reportPayload &&
+                typeof carried.reportPayload === "object"
+                  ? (carried.reportPayload as CanonicalReportPayload)
+                  : canonicalReportPayload(report),
+              attemptVersion: cycleSeq,
+              attempts: 0,
+            },
+            report,
+          );
+        }
         await this.checkpoint(runId, lease, {
           status: "completed",
           checkpoint,
@@ -608,11 +1012,15 @@ export class AgentWorker {
                   // The resolver matches on this id, so a decision written
                   // without one could never be answered by its owner.
                   id: randomUUID(),
-                  code: report.blockingCode ?? "OWNER_ACTION_REQUIRED",
+                  code: failureCode ?? "OWNER_ACTION_REQUIRED",
                   question:
+                    report.narrative.decision ??
                     report.ownerQuestions?.[0]?.question ??
                     report.blockingReason ??
                     "This run needs you before the agent can continue.",
+                  ...(report.ownerQuestions?.[0]?.facts
+                    ? { facts: report.ownerQuestions[0].facts }
+                    : {}),
                   options: rewardDecision
                     ? ["retry", "finalize"]
                     : ["retry", "cancel"],
@@ -620,7 +1028,7 @@ export class AgentWorker {
             : null,
         decisionDeadline: frameExpiresAt ?? decisionDeadline,
         lastError: {
-          code: report.blockingCode ?? "UNKNOWN",
+          code: failureCode ?? "UNKNOWN",
           detail: report.blockingReason ?? null,
         },
         releaseLease: true,
@@ -700,6 +1108,75 @@ export class AgentWorker {
     return this.finalize(runId, lease, checkpoint, report);
   }
 
+  /** Whether this execution was closed as completed while the worker still held its lease. */
+  private async closedAsCompleted(
+    runId: string,
+    lease: WorkerLease,
+  ): Promise<boolean> {
+    const response = await this.session
+      .call<Record<string, unknown>>(
+        `/api/agent/v1/quests/${runId}/execution`,
+        {
+          method: "POST",
+          idempotencyKey: `execution-acquire:${runId}:${this.wallet.address}`,
+          body: { operation: "acquire" },
+        },
+      )
+      .catch(() => null);
+    if (!response?.ok) return false;
+    const parsed = acquisitionSchema.safeParse(
+      (response.data as { execution?: unknown })?.execution ?? response.data,
+    );
+    return (
+      parsed.success &&
+      parsed.data.outcome === "terminal" &&
+      parsed.data.execution_id === lease.executionId &&
+      parsed.data.status === "completed"
+    );
+  }
+
+  // A completed run closed under the worker can no longer checkpoint its report, so it is published or retained on the closed run.
+  private async keepReportOrPublish(
+    runId: string,
+    lease: WorkerLease,
+    patch: Parameters<AgentWorker["checkpoint"]>[2],
+    pending: PendingReport,
+  ): Promise<"kept" | "published" | "retained"> {
+    try {
+      await this.checkpoint(runId, lease, patch);
+      return "kept";
+    } catch (error) {
+      if (!(await this.closedAsCompleted(runId, lease))) throw error;
+      return this.publishOrRetain(runId, lease.executionId, pending);
+    }
+  }
+
+  private async publishOrRetain(
+    runId: string,
+    executionId: string,
+    pending: PendingReport,
+  ): Promise<"published" | "retained"> {
+    const published = await publishReport(this.session, pending.payload, {
+      executionId,
+      attemptVersion: pending.attemptVersion,
+    });
+    if (published) return "published";
+    const report = { ...pending, attempts: pending.attempts + 1 };
+    const retained = await this.session
+      .call(`/api/agent/v1/quests/${runId}/execution`, {
+        method: "POST",
+        idempotencyKey: `execution-retain:${executionId}:${report.attemptVersion}:${report.attempts}`,
+        body: { operation: "retain_report", executionId, report },
+      })
+      .catch(() => null);
+    if (!retained?.ok) {
+      throw new Error(
+        "The completed run's report could not be published or kept",
+      );
+    }
+    return "retained";
+  }
+
   /** Claim the completion key with whatever the run has, and stop retrying. */
   private async finalize(
     runId: string,
@@ -707,34 +1184,301 @@ export class AgentWorker {
     checkpoint: Record<string, unknown>,
     report?: RunReport,
   ): Promise<WorkerCycle> {
-    const finalized = await this.session.call<{ transactionHash?: string }>(
+    const { finalizationPending: resumed, ...base } = checkpoint;
+    const recorded = establishedCompletionOf(base.completionEvidence, runId);
+    if (recorded) {
+      return this.completeFinalization(
+        runId,
+        lease,
+        base,
+        recorded,
+        finalizeCallOf(base.finalizeCall),
+        report,
+      );
+    }
+    // Saved before the call, so a crash resumes finalization and never re-runs the quest.
+    if (resumed !== true) {
+      await this.checkpoint(runId, lease, {
+        status: "finalizing",
+        checkpoint: { ...base, finalizationPending: true },
+        lastError: null,
+      });
+    }
+    const restoredSpend = finalizeBaseSpend(base, report);
+    this.session.restoreUnresolvedPayments(
+      restoredSpend?.unresolvedPayments ?? [],
+    );
+    const finalized = await this.session.call<unknown>(
       `/api/agent/v1/quests/${runId}/complete`,
       { method: "POST", idempotencyKey: `finish:${runId}` },
     );
+    const parsed = finalized.ok ? parseQuestCompletion(finalized.data) : null;
+    const spend = restoredSpend
+      ? withUnresolvedPayments(restoredSpend, this.session.unresolvedPayments())
+      : null;
+    const keyTxHash = parsed?.ok
+      ? null
+      : (issuedKeyTxHash(finalized.data) ??
+        (typeof base.keyTxHash === "string" ? base.keyTxHash : null));
+    const carried = {
+      ...base,
+      ...(spend ? { spend } : {}),
+      ...(keyTxHash ? { keyTxHash } : {}),
+    };
 
-    await this.checkpoint(runId, lease, {
-      status: finalized.ok ? "completed" : "failed",
-      checkpoint: {
-        ...checkpoint,
-        finalizedAtDeadline: true,
-        keyTxHash: finalized.data?.transactionHash ?? null,
-      },
-      lastError: finalized.ok
-        ? null
-        : {
-            code: finalized.code ?? "FINALIZE_FAILED",
-            detail: finalized.message ?? null,
+    if (!parsed?.ok) {
+      const code = parsed ? parsed.code : (finalized.code ?? "FINALIZE_FAILED");
+      const detail = parsed ? parsed.reason : (finalized.message ?? null);
+      // Same operation, same key: a transient answer resumes finalization, never the quest.
+      if (!parsed && finalizeRecoverable(finalized)) {
+        const attempt = Number(base.finalizeAttempts ?? 0) + 1;
+        await this.checkpoint(runId, lease, {
+          status: "finalizing",
+          checkpoint: {
+            ...carried,
+            finalizationPending: true,
+            finalizeAttempts: attempt,
           },
+          nextRetryAt: this.finalizeRetryAt(
+            attempt,
+            report?.runEndsAt ?? base.runEndsAt,
+          ),
+          lastError: { code, detail },
+          releaseLease: true,
+        });
+        return {
+          outcome: "retry_scheduled",
+          runId,
+          ...(report ? { report } : {}),
+          failureClass: "retryable",
+          detail:
+            "Recording the quest's completion failed for now; it will be tried again.",
+        };
+      }
+      await this.checkpoint(runId, lease, {
+        status: "failed",
+        checkpoint: {
+          ...carried,
+          finalizedAtDeadline: true,
+          keyTxHash,
+        },
+        lastError: { code, detail },
+        releaseLease: true,
+      });
+      return {
+        outcome: "retry_scheduled",
+        runId,
+        ...(report ? { report } : {}),
+        failureClass: "fatal",
+        detail: unfinalizedDetail(
+          code,
+          detail,
+          report?.tasks ?? base.tasks,
+          keyTxHash,
+        ),
+      };
+    }
+
+    const evidence: EstablishedCompletion = {
+      runId,
+      transactionHash: parsed.evidence.transactionHash,
+      completionBonusGranted: parsed.evidence.completionBonusGranted,
+      ...(parsed.evidence.completionBonusWithheld
+        ? { completionBonusWithheld: true }
+        : {}),
+      rewardWallet: parsed.evidence.rewardWallet,
+      runEndsAt:
+        report?.runEndsAt ??
+        (typeof base.runEndsAt === "string" ? base.runEndsAt : null),
+      questTitle: report?.questTitle ?? null,
+    };
+    const call: FinalizeCall = {
+      paid: finalized.paid,
+      discounted: finalized.discounted,
+      ...(finalized.paidAmountRaw
+        ? { paidAmountRaw: finalized.paidAmountRaw }
+        : {}),
+      ...(finalized.savedAmountRaw
+        ? { savedAmountRaw: finalized.savedAmountRaw }
+        : {}),
+    };
+    const confirmed = {
+      ...carried,
+      finalizedAtDeadline: true,
+      questCompleted: true,
+      keyTxHash: evidence.transactionHash,
+      completionBonusGranted: evidence.completionBonusGranted,
+      completionEvidence: evidence,
+      finalizeCall: call,
+    };
+    // Recorded before narration, so a crash after the platform confirmed cannot lose the completion.
+    await this.checkpoint(runId, lease, {
+      status: "finalizing",
+      checkpoint: { ...confirmed, finalizationPending: true },
+      lastError: null,
+    });
+    return this.completeFinalization(
+      runId,
+      lease,
+      confirmed,
+      evidence,
+      call,
+      report,
+    );
+  }
+
+  private async completeFinalization(
+    runId: string,
+    lease: WorkerLease,
+    base: Record<string, unknown>,
+    evidence: EstablishedCompletion,
+    call: FinalizeCall,
+    report?: RunReport,
+  ): Promise<WorkerCycle> {
+    const { finalizeCall: _counted, ...carried } = base;
+    const publishSeq = Number(carried.cycleSeq ?? 0);
+    const facts = finalizedFacts(
+      runId,
+      carried,
+      evidence,
+      call,
+      this.wallet,
+      report,
+    );
+    const finalReport: RunReport = {
+      ...facts,
+      narrative: await narrateRun(this.config, facts),
+      succeeded: true,
+    };
+    const pending: PendingReport = {
+      payload: canonicalReportPayload(finalReport),
+      attemptVersion: publishSeq,
+      attempts: 0,
+    };
+    const established = {
+      ...carried,
+      cycleSeq: publishSeq + 1,
+      finalizedAtDeadline: true,
+      questCompleted: true,
+      keyTxHash: evidence.transactionHash,
+      completionBonusGranted: evidence.completionBonusGranted,
+      completionEvidence: evidence,
+      ...(finalReport.spend ? { spend: finalReport.spend } : {}),
+      pendingReport: pending,
+    };
+    // Saved before publishing, so a restart re-sends this exact report rather than narrating a new one.
+    const kept = await this.keepReportOrPublish(
+      runId,
+      lease,
+      { status: "finalizing", checkpoint: established, lastError: null },
+      pending,
+    );
+    if (kept !== "kept") {
+      return { outcome: "ran", runId, report: finalReport };
+    }
+    const delivered = await this.deliverReport(
+      runId,
+      lease,
+      established,
+      pending,
+      finalReport,
+    );
+    return delivered.outcome === "ran"
+      ? {
+          ...delivered,
+          detail:
+            "Finalized with an unresolved task reward rather than losing the key.",
+        }
+      : delivered;
+  }
+
+  private finalizeRetryAt(attempt: number, runEndsAt: unknown): string {
+    const next = this.now() + retryDelayMs(attempt);
+    const end = typeof runEndsAt === "string" ? Date.parse(runEndsAt) : NaN;
+    // A retry scheduled past the close could never succeed, so the last one lands just inside it.
+    return new Date(
+      Number.isFinite(end)
+        ? Math.max(this.now() + 1_000, Math.min(next, end - 30_000))
+        : next,
+    ).toISOString();
+  }
+
+  private async deliverReport(
+    runId: string,
+    lease: WorkerLease,
+    carried: Record<string, unknown>,
+    pending: PendingReport,
+    report?: RunReport,
+  ): Promise<WorkerCycle> {
+    const published = await publishReport(this.session, pending.payload, {
+      executionId: lease.executionId,
+      attemptVersion: pending.attemptVersion,
+    });
+    if (!published) {
+      return this.deliveryPending(
+        runId,
+        lease,
+        carried,
+        { ...pending, attempts: pending.attempts + 1 },
+        report,
+      );
+    }
+    const { pendingReport: _delivered, ...completed } = carried;
+    await this.checkpoint(runId, lease, {
+      status: "completed",
+      checkpoint: completed,
+      lastError: null,
       releaseLease: true,
     });
-
     return {
-      outcome: finalized.ok ? "ran" : "retry_scheduled",
+      outcome: "ran",
+      runId,
+      report:
+        report ?? reportFromCanonicalPayload(pending.payload, this.wallet),
+    };
+  }
+
+  private async deliveryPending(
+    runId: string,
+    lease: WorkerLease,
+    checkpoint: Record<string, unknown>,
+    pending: PendingReport,
+    report?: RunReport,
+  ): Promise<WorkerCycle> {
+    const detail =
+      "The quest is complete, but its report has not been saved yet.";
+    const kept = await this.keepReportOrPublish(
+      runId,
+      lease,
+      {
+        status: "finalizing",
+        checkpoint: {
+          ...checkpoint,
+          questCompleted: true,
+          pendingReport: pending,
+        },
+        nextRetryAt: new Date(
+          this.now() + retryDelayMs(Math.max(1, pending.attempts)),
+        ).toISOString(),
+        lastError: { code: REPORT_PUBLICATION_FAILED, detail },
+        releaseLease: true,
+      },
+      pending,
+    );
+    if (kept !== "kept") {
+      return {
+        outcome: "ran",
+        runId,
+        report:
+          report ?? reportFromCanonicalPayload(pending.payload, this.wallet),
+      };
+    }
+    return {
+      outcome: "retry_scheduled",
       runId,
       ...(report ? { report } : {}),
-      detail: finalized.ok
-        ? "Finalized with an unresolved task reward rather than losing the key."
-        : finalized.message,
+      failureClass: "retryable",
+      detail,
     };
   }
 

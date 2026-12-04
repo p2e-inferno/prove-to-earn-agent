@@ -24,7 +24,9 @@ export class NetworkMismatchError extends Error {
 }
 
 /** Contracts the agent will call; an empty address here is a wrong network. */
-function requiredContracts(): Array<{ name: string; address: string }> {
+function requiredContracts(
+  ethUsdcOnly = false,
+): Array<{ name: string; address: string }> {
   const contracts: Array<{ name: string; address: string }> = [
     {
       name: "uniswap.universalRouter",
@@ -42,9 +44,15 @@ function requiredContracts(): Array<{ name: string; address: string }> {
   ];
   const vendor = process.env.NEXT_PUBLIC_DG_VENDOR_ADDRESS;
   if (vendor) contracts.push({ name: "vendor", address: vendor });
-  return contracts.filter((entry) =>
-    /^0x[a-fA-F0-9]{40}$/.test(String(entry.address)),
-  );
+  return contracts
+    .filter(
+      (entry) =>
+        !ethUsdcOnly ||
+        (!entry.name.includes("up") &&
+          entry.name !== "vendor" &&
+          (!entry.name.startsWith("pool.") || entry.name === "pool.eth_usdc")),
+    )
+    .filter((entry) => /^0x[a-fA-F0-9]{40}$/.test(String(entry.address)));
 }
 
 /**
@@ -58,6 +66,7 @@ function requiredContracts(): Array<{ name: string; address: string }> {
 export async function assertAgentNetwork(
   wallet: AgentWallet,
   config: RunnerConfig,
+  ethUsdcOnly = false,
 ): Promise<NetworkCheck[]> {
   const checks: NetworkCheck[] = [];
   const vendorAddress = process.env.NEXT_PUBLIC_DG_VENDOR_ADDRESS?.trim();
@@ -68,13 +77,14 @@ export async function assertAgentNetwork(
     detail: `configured ${config.chainId}, expected ${BASE_MAINNET_CHAIN_ID}`,
   });
 
-  checks.push({
-    name: "vendor.address",
-    ok: Boolean(vendorAddress && /^0x[a-fA-F0-9]{40}$/.test(vendorAddress)),
-    detail: vendorAddress
-      ? "configured vendor address is invalid"
-      : "NEXT_PUBLIC_DG_VENDOR_ADDRESS is required",
-  });
+  if (!ethUsdcOnly)
+    checks.push({
+      name: "vendor.address",
+      ok: Boolean(vendorAddress && /^0x[a-fA-F0-9]{40}$/.test(vendorAddress)),
+      detail: vendorAddress
+        ? "configured vendor address is invalid"
+        : "NEXT_PUBLIC_DG_VENDOR_ADDRESS is required",
+    });
 
   let observedChainId: number | null = null;
   try {
@@ -103,7 +113,7 @@ export async function assertAgentNetwork(
 
   // A correct address on the wrong chain has no code, which is the cheapest
   // way to catch a testnet RPC paired with mainnet addresses.
-  for (const contract of requiredContracts()) {
+  for (const contract of requiredContracts(ethUsdcOnly)) {
     try {
       const bytecode = await wallet.publicClient.getBytecode({
         address: contract.address as `0x${string}`,
@@ -146,7 +156,7 @@ export async function assertAgentNetwork(
       decimals: 6,
     },
     { name: "up", address: UNISWAP_ADDRESSES.up, symbol: "UP", decimals: 18 },
-  ]) {
+  ].filter((token) => !ethUsdcOnly || token.name !== "up")) {
     try {
       const [symbol, decimals] = await Promise.all([
         wallet.publicClient.readContract({
@@ -174,7 +184,11 @@ export async function assertAgentNetwork(
     }
   }
 
-  if (vendorAddress && /^0x[a-fA-F0-9]{40}$/.test(vendorAddress)) {
+  if (
+    !ethUsdcOnly &&
+    vendorAddress &&
+    /^0x[a-fA-F0-9]{40}$/.test(vendorAddress)
+  ) {
     try {
       const tokens = (await wallet.publicClient.readContract({
         address: vendorAddress as `0x${string}`,

@@ -9,6 +9,7 @@ export {
   createCdpWallet,
   createLocalWallet,
   createEoaWallet,
+  createReadOnlyClient,
   type AgentWallet,
   type X402Signer,
 } from "./wallet";
@@ -20,7 +21,13 @@ export {
   type SwapRequest,
   type SwapExecution,
 } from "./uniswap-action";
-export { ensureSwapApprovals, type ApprovalStep } from "./approvals";
+export {
+  ensureSwapApprovals,
+  planErc20Allowance,
+  planSwapApprovals,
+  type ApprovalStep,
+  type PlannedApproval,
+} from "./approvals";
 export {
   fetchAgentHistory,
   summarizeHistory,

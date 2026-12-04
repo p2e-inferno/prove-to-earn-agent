@@ -1,12 +1,20 @@
 import {
   paidFetch,
   type PaidFetchResult,
+  type UncertainPayment,
   type WorldDiscountEligibility,
   type X402PaymentLifecycle,
 } from "./paid-fetch";
 import { z } from "zod";
 import type { AgentWallet } from "./wallet";
 import type { RunnerConfig } from "./config";
+import {
+  GATEWAY_REDIRECTED,
+  WALLET_PROVIDER_TIMEOUT,
+  agentFetch,
+} from "./timeouts";
+
+const MAX_UNRESOLVED_PAYMENTS = 32;
 
 export class AgentSession {
   private token: string | null = null;
@@ -14,6 +22,8 @@ export class AgentSession {
   private currentExecutionMode: "owner_invoked" | "scheduled" | null = null;
   private paymentRemainingRaw: bigint | null;
   private paymentLifecycle: X402PaymentLifecycle | undefined;
+  // Signed payments whose settlement is unknown, held against the budget until evidence resolves them.
+  private readonly unresolved = new Map<string, UncertainPayment>();
 
   constructor(
     private readonly wallet: AgentWallet,
@@ -28,8 +38,62 @@ export class AgentSession {
     this.paymentLifecycle = lifecycle;
   }
 
+  /** Replaces the ledger with one run's checkpointed entries; the caller's budget already excludes them. */
+  restoreUnresolvedPayments(payments: readonly UncertainPayment[]): void {
+    this.unresolved.clear();
+    for (const payment of payments) {
+      this.unresolved.set(payment.idempotencyKey, { ...payment });
+    }
+  }
+
+  unresolvedPayments(): UncertainPayment[] {
+    return [...this.unresolved.values()].slice(-MAX_UNRESOLVED_PAYMENTS);
+  }
+
+  private holdUncertain(payment: UncertainPayment): void {
+    const held = this.unresolved.get(payment.idempotencyKey);
+    // At most one attempt of a request can settle, so one hold covers them all.
+    if (!held && this.paymentRemainingRaw !== null) {
+      const amount = BigInt(payment.amountRaw);
+      this.paymentRemainingRaw =
+        this.paymentRemainingRaw > amount
+          ? this.paymentRemainingRaw - amount
+          : 0n;
+    }
+    this.unresolved.set(payment.idempotencyKey, payment);
+  }
+
+  /** Settles an earlier uncertain payment once this answer proves what became of it. */
+  private resolveUncertain<T>(
+    key: string | undefined,
+    result: PaidFetchResult<T>,
+  ): PaidFetchResult<T> {
+    const held = key ? this.unresolved.get(key) : undefined;
+    if (!key || !held) return result;
+    const settledEarlier = result.replay === "completed";
+    const provedUnsettled =
+      result.replay === "failed" ||
+      result.settlement === "settled" ||
+      result.settlement === "unsettled";
+    if (!settledEarlier && !provedUnsettled) return result;
+    this.unresolved.delete(key);
+    if (this.paymentRemainingRaw !== null) {
+      this.paymentRemainingRaw += BigInt(held.amountRaw);
+    }
+    // With a reservation ledger, the lifecycle has already accounted the replay.
+    if (!settledEarlier || this.paymentLifecycle || result.paid) return result;
+    return {
+      ...result,
+      paid: true,
+      discounted: held.discounted,
+      paidAmountRaw: held.amountRaw,
+      ...(held.savedAmountRaw ? { savedAmountRaw: held.savedAmountRaw } : {}),
+      recoveredPayment: true,
+    };
+  }
+
   private async fetchJson(path: string, body: unknown): Promise<unknown> {
-    const response = await fetch(`${this.config.gatewayBaseUrl}${path}`, {
+    const response = await agentFetch(`${this.config.gatewayBaseUrl}${path}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
@@ -97,17 +161,21 @@ export class AgentSession {
   ): Promise<PaidFetchResult<T>> {
     try {
       const bearerToken = await this.bearer();
-      const result = await paidFetch<T>(
-        this.wallet,
-        `${this.config.gatewayBaseUrl}${path}`,
-        {
-          ...options,
-          bearerToken,
-          paymentLifecycle: this.paymentLifecycle,
-          ...(this.paymentRemainingRaw !== null
-            ? { maxPaymentRaw: this.paymentRemainingRaw.toString() }
-            : {}),
-        },
+      const result = this.resolveUncertain(
+        options.idempotencyKey,
+        await paidFetch<T>(
+          this.wallet,
+          `${this.config.gatewayBaseUrl}${path}`,
+          {
+            ...options,
+            bearerToken,
+            paymentLifecycle: this.paymentLifecycle,
+            onUncertainPayment: (payment) => this.holdUncertain(payment),
+            ...(this.paymentRemainingRaw !== null
+              ? { maxPaymentRaw: this.paymentRemainingRaw.toString() }
+              : {}),
+          },
+        ),
       );
       if (result.paidAmountRaw && this.paymentRemainingRaw !== null) {
         this.paymentRemainingRaw =
@@ -143,6 +211,33 @@ export class AgentSession {
           discounted: false,
         };
       }
+      if (message === GATEWAY_REDIRECTED) {
+        return {
+          status: 0,
+          ok: false,
+          code: "GATEWAY_MISCONFIGURED",
+          category: "transport",
+          message: `The P2E gateway at ${this.config.gatewayBaseUrl} redirected the request to another address. Set P2E_GATEWAY_URL to the final address.`,
+          retryable: false,
+          paid: false,
+          discounted: false,
+        };
+      }
+      if (message === WALLET_PROVIDER_TIMEOUT) {
+        return {
+          status: 0,
+          ok: false,
+          code: WALLET_PROVIDER_TIMEOUT,
+          category: "transport",
+          message: "The agent's wallet provider did not respond in time.",
+          retryable: true,
+          paid: false,
+          discounted: false,
+        };
+      }
+      // AbortSignal.timeout rejects with a DOMException, which is not an Error in every runtime.
+      const timedOut =
+        (error as { name?: unknown } | null)?.name === "TimeoutError";
       const unreachable =
         message.includes("fetch failed") ||
         message.includes("ECONNREFUSED") ||
@@ -151,17 +246,21 @@ export class AgentSession {
       return {
         status: 0,
         ok: false,
-        code: unreachable
-          ? "GATEWAY_UNREACHABLE"
-          : message.startsWith("Session")
-            ? "SESSION_FAILED"
-            : "TRANSPORT_ERROR",
+        code: timedOut
+          ? "GATEWAY_TIMEOUT"
+          : unreachable
+            ? "GATEWAY_UNREACHABLE"
+            : message.startsWith("Session")
+              ? "SESSION_FAILED"
+              : "TRANSPORT_ERROR",
         category: message.startsWith("Session")
           ? "authentication"
           : "transport",
-        message: unreachable
-          ? `Could not reach the P2E gateway at ${this.config.gatewayBaseUrl}.`
-          : message,
+        message: timedOut
+          ? `The P2E gateway at ${this.config.gatewayBaseUrl} did not respond in time.`
+          : unreachable
+            ? `Could not reach the P2E gateway at ${this.config.gatewayBaseUrl}.`
+            : message,
         retryable: true,
         paid: false,
         discounted: false,

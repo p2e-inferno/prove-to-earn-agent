@@ -9,11 +9,12 @@ export const questCompletionSchema = z
       .string()
       .regex(/^0x[a-fA-F0-9]{64}$/)
       .nullable(),
-    bonusAmount: z.number().finite().nonnegative(),
+    bonusAmount: z.number().finite().nonnegative().nullable(),
     rewardWallet: z
       .string()
       .regex(/^0x[a-fA-F0-9]{40}$/)
       .nullable(),
+    bonusWithheld: z.literal(true).optional(),
   })
   .strict();
 

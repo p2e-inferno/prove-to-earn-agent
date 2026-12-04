@@ -21,6 +21,8 @@ export interface RunnerConfig {
   maxFundingSwaps?: number | null;
   maxX402PerRunRaw?: string;
   minNativeReserveRaw?: string;
+  /** IANA zone the owner reads times in; UTC when unknown. */
+  ownerTimeZone?: string;
   /**
    * Model for the narration. The provider is OpenRouter via lib/ai/client, the
    * same path the owner-facing chat uses; absent credentials mean deterministic

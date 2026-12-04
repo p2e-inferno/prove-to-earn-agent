@@ -320,6 +320,36 @@ describe("planAndExecute", () => {
     expect(result.planned).toBe(false);
   });
 
+  it("stops at once with its own code when the model no longer exists", async () => {
+    chatCompletion.mockReset();
+    observe.mockResolvedValue(observation([candidate("a")]));
+    chatCompletion.mockResolvedValue({
+      success: false,
+      error: "OpenRouter API error: 404",
+      code: "AI_MODEL_NOT_FOUND",
+    });
+
+    const result = await planAndExecute(deps);
+
+    expect(chatCompletion).toHaveBeenCalledTimes(1);
+    expect(executeCandidate).not.toHaveBeenCalled();
+    expect(result.stopCode).toBe("PLANNER_MODEL_NOT_FOUND");
+  });
+
+  it("keeps a transient model failure on the retryable stop code", async () => {
+    chatCompletion.mockReset();
+    observe.mockResolvedValue(observation([candidate("a")]));
+    chatCompletion.mockResolvedValue({
+      success: false,
+      error: "OpenRouter API error: 429",
+      code: "AI_API_ERROR",
+    });
+
+    const result = await planAndExecute(deps);
+
+    expect(result.stopCode).toBe("PLANNER_UNAVAILABLE");
+  });
+
   it("stops when the model answers instead of calling a tool", async () => {
     observe.mockResolvedValue(observation([candidate("a"), candidate("b")]));
     chatCompletion.mockResolvedValue(answers());
@@ -328,6 +358,33 @@ describe("planAndExecute", () => {
 
     expect(chatCompletion).toHaveBeenCalledTimes(1);
     expect(executeCandidate).not.toHaveBeenCalled();
+  });
+
+  it("reports the step limit when the model never finishes", async () => {
+    chatCompletion.mockResolvedValue(calls("observe_run"));
+
+    const result = await planAndExecute(deps);
+
+    expect(chatCompletion).toHaveBeenCalledTimes(32);
+    expect(executeCandidate).not.toHaveBeenCalled();
+    expect(result.stopCode).toBe("PLANNER_STEP_LIMIT");
+  });
+
+  it("carries a paused task out as a time blocker when nothing else can run", async () => {
+    const paused = {
+      taskId: "t-buy",
+      code: "VENDOR_PAUSED",
+      message: "The vendor is paused.",
+    };
+    observe.mockResolvedValue(observation([], { timeBlockers: [paused] }));
+    chatCompletion.mockResolvedValue(calls("observe_run"));
+
+    const result = await planAndExecute(deps);
+
+    expect(chatCompletion).toHaveBeenCalledTimes(1);
+    expect(result.timeBlockers).toEqual([paused]);
+    expect(result.ownerBlockers).toEqual([]);
+    expect(result.stopCode).toBeUndefined();
   });
 
   it("never shows the model anything it could turn into calldata", async () => {

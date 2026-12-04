@@ -8,9 +8,11 @@ import {
   type VendorAccountTotals,
   type VendorEvent,
 } from "@vendor/graph-queries";
+import { querySubgraph } from "@vendor/graph-client";
+import { getStageLabel } from "@vendor/blockchain/vendor-constants";
 import type { RunnerConfig } from "./config";
+import { AGENT_REQUEST_TIMEOUT_MS } from "./timeouts";
 import type { AgentWallet } from "./wallet";
-import { paidFetch } from "./paid-fetch";
 
 export interface AgentHistory {
   swaps: SubgraphSwap[];
@@ -31,41 +33,38 @@ export interface HistorySourceState {
 
 const HISTORY_LIMIT = 10;
 
-/**
- * What this agent has already done on-chain, from The Graph over x402 —
- * pay-per-query in USDC on Base, no API key anywhere in the runner.
- *
- * This is the agent's memory, not a trading signal. Daily-quest tasks are a
- * reward requirement and are performed regardless of market conditions, so
- * nothing here decides whether to act; it gives the narration something true to
- * say about how this run compares to the last few.
- */
 export async function fetchAgentHistory(
-  wallet: AgentWallet,
-  config: RunnerConfig,
-  /** Same tally the gateway calls use: a Graph query is billed like any other. */
-  track?: (result: { paid: boolean; discounted: boolean }) => void,
+  wallet: {
+    address: AgentWallet["address"];
+    publicClient: Pick<AgentWallet["publicClient"], "getBlockNumber">;
+  },
+  config: Pick<
+    RunnerConfig,
+    "graphGatewayUrl" | "graphUniswapSubgraphId" | "graphVendorSubgraphId"
+  >,
 ): Promise<AgentHistory> {
   const address = wallet.address.toLowerCase();
-  const [swaps, vendor, currentBlock] = await Promise.all([
-    querySubgraph(
-      wallet,
-      config,
-      config.graphUniswapSubgraphId,
-      RECENT_SWAPS_QUERY,
-      { origins: [address], first: HISTORY_LIMIT },
-      track,
-    ),
-    querySubgraph(
-      wallet,
-      config,
-      config.graphVendorSubgraphId,
-      VENDOR_ACTIVITY_QUERY,
-      { accounts: [address], first: HISTORY_LIMIT },
-      track,
-    ),
+  const queryOptions = {
+    gatewayUrl: config.graphGatewayUrl,
+    timeoutMs: AGENT_REQUEST_TIMEOUT_MS,
+  };
+  const [swapsResult, vendorResult, currentBlock] = await Promise.all([
+    querySubgraph({
+      ...queryOptions,
+      subgraphId: config.graphUniswapSubgraphId,
+      query: RECENT_SWAPS_QUERY,
+      variables: { origins: [address], first: HISTORY_LIMIT },
+    }),
+    querySubgraph({
+      ...queryOptions,
+      subgraphId: config.graphVendorSubgraphId,
+      query: VENDOR_ACTIVITY_QUERY,
+      variables: { accounts: [address], first: HISTORY_LIMIT },
+    }),
     wallet.publicClient.getBlockNumber(),
   ]);
+  const swaps = swapsResult.ok ? swapsResult.data : null;
+  const vendor = vendorResult.ok ? vendorResult.data : null;
 
   const activity = normalizeVendorActivity(vendor);
   const sourceState = (data: unknown): HistorySourceState => {
@@ -94,30 +93,6 @@ export async function fetchAgentHistory(
   };
 }
 
-async function querySubgraph(
-  wallet: AgentWallet,
-  config: RunnerConfig,
-  subgraphId: string | undefined,
-  query: string,
-  variables: Record<string, unknown>,
-  track?: (result: { paid: boolean; discounted: boolean }) => void,
-): Promise<unknown> {
-  if (!subgraphId) return null;
-
-  const url = `${config.graphGatewayUrl}/api/x402/subgraphs/id/${subgraphId}`;
-  try {
-    const result = await paidFetch<Record<string, unknown>>(wallet, url, {
-      method: "POST",
-      body: { query, variables },
-    });
-    track?.(result);
-    return result.data ?? null;
-  } catch {
-    // History is context, never a precondition: losing it must not stop a run.
-    return null;
-  }
-}
-
 /** One line the narration can use without restating the whole history. */
 export function summarizeHistory(history: AgentHistory): string | null {
   const parts: string[] = [];
@@ -126,7 +101,7 @@ export function summarizeHistory(history: AgentHistory): string | null {
   }
   if (history.vendorTotals.length) {
     const stage = Math.max(...history.vendorTotals.map((t) => t.stage));
-    parts.push(`vendor stage ${stage}`);
+    parts.push(`Vendor stage: ${getStageLabel(stage)}`);
   }
   if (history.vendorEvents.length) {
     parts.push(`${history.vendorEvents.length} recent vendor action(s)`);
