@@ -31,6 +31,7 @@ jest.mock("./actions/vendor", () => ({
 }));
 
 import { snapshot as vendorSnapshot } from "@vendor/rebalancing/test-fixtures";
+import fixtures from "./client/__fixtures__/agentic-markets-fixtures.json";
 import { DEFAULT_SLIPPAGE_BPS, FEE_CONFIG } from "@vendor/uniswap/constants";
 import { operatingNeeds } from "./balances";
 import { observeCandidates, executeCandidate } from "./candidates";
@@ -1976,5 +1977,115 @@ it("retains the submitted hash when receipt confirmation times out", async () =>
   expect(result).toMatchObject({
     status: "submitted",
     txHash: `0x${"11".repeat(32)}`,
+  });
+});
+
+describe("the owner's signed action allow-list", () => {
+  const signedActions = fixtures.config.authorization.policy.actions;
+  const signed = { ...config, allowedActions: signedActions } as RunnerConfig;
+
+  it("blocks a quest task whose action the policy does not authorize, without analysing it", async () => {
+    const observation = await observeCandidates({
+      wallet,
+      config: signed,
+      tasks: [buyTask],
+    });
+
+    expect(observation.candidates).toEqual([]);
+    expect(observation.fatalBlockers).toEqual([
+      expect.objectContaining({
+        taskId: "t-buy",
+        code: "ACTION_NOT_AUTHORIZED",
+      }),
+    ]);
+    expect(analyze).not.toHaveBeenCalled();
+  });
+
+  it("does not offer a prerequisite whose action the policy does not authorize", async () => {
+    const sell = actionForTaskType("vendor_sell")!;
+    jest
+      .spyOn(sell, "analyze")
+      .mockResolvedValue(analysisWithDeficit("500", "DG") as never);
+    upRequiredForDg.mockResolvedValue(400n);
+    const buy = actionByName("p2e_vendor_buy")!;
+    const buyAnalysis = jest
+      .spyOn(buy, "analyze")
+      .mockResolvedValue(readyAnalysis() as never);
+
+    const observation = await observeCandidates({
+      wallet,
+      config: {
+        ...signed,
+        allowedActions: [...signedActions, { actionId: "p2e_vendor_sell", version: 2 }],
+      },
+      tasks: [sellTask],
+    });
+
+    expect(
+      observation.candidates.map((candidate) => candidate.actionName),
+    ).not.toContain("p2e_vendor_buy");
+    expect(buyAnalysis).not.toHaveBeenCalled();
+  });
+
+  it("refuses at execution a candidate whose action version the policy does not authorize", async () => {
+    const result = await executeCandidate({
+      candidate: {
+        candidateId: `cand_${"b".repeat(32)}`,
+        actionName: "p2e_uniswap_swap",
+        actionVersion: 2,
+        purpose: { kind: "quest_task", taskId: "t1" },
+        input: { pair: "ETH_USDC", direction: "A_TO_B", amountInRaw: "1000" },
+        analysis: readyAnalysis(),
+        stateVersion: "s1",
+        estimatedCostUsd: null,
+        usefulEffects: 1,
+        rank: 1,
+        explanation: "go",
+        expiresAt: null,
+      } as ActionCandidate,
+      expectedStateVersion: "s1",
+      wallet,
+      config: {
+        ...signed,
+        allowedActions: [{ actionId: "p2e_uniswap_swap", version: 1 }],
+      },
+    });
+
+    expect(result).toMatchObject({
+      status: "fatal_error",
+      code: "ACTION_NOT_AUTHORIZED",
+    });
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("still executes an action the policy authorizes", async () => {
+    execute.mockResolvedValue({
+      status: "confirmed",
+      txHash: `0x${"11".repeat(32)}`,
+      approvals: [],
+      blockNumber: "1",
+    });
+
+    const result = await executeCandidate({
+      candidate: {
+        candidateId: `cand_${"c".repeat(32)}`,
+        actionName: "p2e_uniswap_swap",
+        actionVersion: 2,
+        purpose: { kind: "quest_task", taskId: "t1" },
+        input: { pair: "ETH_USDC", direction: "A_TO_B", amountInRaw: "1000" },
+        analysis: readyAnalysis(),
+        stateVersion: "s1",
+        estimatedCostUsd: null,
+        usefulEffects: 1,
+        rank: 1,
+        explanation: "go",
+        expiresAt: null,
+      } as ActionCandidate,
+      expectedStateVersion: "s1",
+      wallet,
+      config: signed,
+    });
+
+    expect(result.status).toBe("confirmed");
   });
 });
