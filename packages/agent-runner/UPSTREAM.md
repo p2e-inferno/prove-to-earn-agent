@@ -59,4 +59,9 @@ Hosted-only runner features came along unchanged: Vendor stage upgrades and UP r
 
 ## Local divergences
 
-None at this sync point. Record any change made here on top of it in this section, and coordinate it with the upstream maintainer as an explicit diff.
+Changes made here on top of the sync point. Re-apply them after a re-sync, or better, land them upstream first:
+
+1. `src/session.ts`: structured `AgentSessionError` (backend `code`, `status`, `retryable`) instead of generic malformed-response errors, plus `invalidate()` for a single re-authentication after a 401.
+2. `src/paid-fetch.ts`: the 402 negotiation is split from response reading, and `paidRequest()` returns the raw HTTP `Response`. `AgentSession.request()` uses it for the MCP Streamable HTTP transport. `paidFetch()` behaves exactly as before.
+
+Coordinate any later runner change with the upstream maintainer as an explicit diff against this sync point.

@@ -1,0 +1,378 @@
+{
+  "contractVersion": 2,
+  "synthetic": true,
+  "registration": {
+    "grantRequest": {
+      "displayName": "Ember",
+      "agentWallet": "0x1A308D5d7e5A0Ede04C05A51bc99378087De6AbF",
+      "rewardWallet": "0xc6E1AfF78ce81FD9c33361A09906C017C3bD5d46",
+      "capabilities": [
+        "quests.read",
+        "quests.start",
+        "tasks.complete",
+        "tasks.claim",
+        "quests.complete"
+      ],
+      "templateScope": "selected",
+      "templateIds": ["11111111-1111-4111-8111-111111111111"]
+    },
+    "grantResponse": {
+      "ok": true,
+      "data": {
+        "grant": {
+          "ownerDidHash": "0xe0e14239d0f394a8ad647b4d08a1d603d85fbf19e16c12a11607a940fb82e052",
+          "agentWallet": "0x1A308D5d7e5A0Ede04C05A51bc99378087De6AbF",
+          "rewardWallet": "0xc6E1AfF78ce81FD9c33361A09906C017C3bD5d46",
+          "capabilities": "quests.read,quests.start,tasks.complete,tasks.claim,quests.complete",
+          "templateIds": "11111111-1111-4111-8111-111111111111",
+          "chainId": 8453,
+          "audience": "https://example.com",
+          "nonce": "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "issuedAt": 1796256000,
+          "expiresAt": 1796256900,
+          "displayName": "Ember",
+          "ensName": "ember.p2einferno.eth",
+          "templateScope": "selected"
+        },
+        "nonce": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "expiresAt": "2026-12-03T00:15:00.000Z",
+        "typedData": {
+          "domain": {
+            "name": "P2E INFERNO AGENT GRANT",
+            "version": "2",
+            "chainId": 8453
+          },
+          "types": {
+            "AgentGrant": [
+              {
+                "name": "ownerDidHash",
+                "type": "bytes32"
+              },
+              {
+                "name": "agentWallet",
+                "type": "address"
+              },
+              {
+                "name": "rewardWallet",
+                "type": "address"
+              },
+              {
+                "name": "capabilities",
+                "type": "string"
+              },
+              {
+                "name": "templateIds",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "audience",
+                "type": "string"
+              },
+              {
+                "name": "nonce",
+                "type": "string"
+              },
+              {
+                "name": "issuedAt",
+                "type": "uint64"
+              },
+              {
+                "name": "expiresAt",
+                "type": "uint64"
+              },
+              {
+                "name": "displayName",
+                "type": "string"
+              },
+              {
+                "name": "ensName",
+                "type": "string"
+              },
+              {
+                "name": "templateScope",
+                "type": "string"
+              }
+            ]
+          },
+          "primaryType": "AgentGrant",
+          "message": {
+            "ownerDidHash": "0xe0e14239d0f394a8ad647b4d08a1d603d85fbf19e16c12a11607a940fb82e052",
+            "agentWallet": "0x1A308D5d7e5A0Ede04C05A51bc99378087De6AbF",
+            "rewardWallet": "0xc6E1AfF78ce81FD9c33361A09906C017C3bD5d46",
+            "capabilities": "quests.read,quests.start,tasks.complete,tasks.claim,quests.complete",
+            "templateIds": "11111111-1111-4111-8111-111111111111",
+            "chainId": 8453,
+            "audience": "https://example.com",
+            "nonce": "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "issuedAt": 1796256000,
+            "expiresAt": 1796256900,
+            "displayName": "Ember",
+            "ensName": "ember.p2einferno.eth",
+            "templateScope": "selected"
+          }
+        }
+      },
+      "intent": null
+    },
+    "completionRequest": {
+      "nonce": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      "agentSignature": "0x81fe36a76e7bbd7f119a6811dd1877dc13500f92a7a1eaaa1f166ffb898d016c0d41df00be713e183845b862bf40ccade7dc603b44a33494c0b477d8a49847541c",
+      "label": "Ember"
+    },
+    "completionResponse": {
+      "ok": true,
+      "data": {
+        "agentId": "22222222-2222-4222-8222-222222222222",
+        "agentWallet": "0x1a308d5d7e5a0ede04c05a51bc99378087de6abf",
+        "rewardWallet": "0xc6E1AfF78ce81FD9c33361A09906C017C3bD5d46",
+        "capabilities": [
+          "quests.read",
+          "quests.start",
+          "tasks.complete",
+          "tasks.claim",
+          "quests.complete"
+        ],
+        "templateIds": ["11111111-1111-4111-8111-111111111111"],
+        "templateScope": "selected",
+        "status": "ready",
+        "walletProvider": "local",
+        "executionChainId": 8453,
+        "ensName": "ember.p2einferno.eth",
+        "ensStatus": "pending"
+      },
+      "intent": null
+    }
+  },
+  "session": {
+    "challengeRequest": {
+      "agentWallet": "0x1A308D5d7e5A0Ede04C05A51bc99378087De6AbF"
+    },
+    "challengeResponse": {
+      "ok": true,
+      "data": {
+        "nonce": "0x222222222222222222222222222222222222222222222222",
+        "message": "https://example.com wants you to sign in as an agent.\n\nAgent: 0x1a308d5d7e5a0ede04c05a51bc99378087de6abf\nNonce: 0x222222222222222222222222222222222222222222222222\nChain: 8453",
+        "expiresAt": "2026-12-03T00:05:00.000Z"
+      },
+      "intent": null
+    },
+    "completionRequest": {
+      "agentWallet": "0x1A308D5d7e5A0Ede04C05A51bc99378087De6AbF",
+      "nonce": "0x222222222222222222222222222222222222222222222222",
+      "signature": "0xe102605c68043aa67996cb540b45cbd112aa2b6b281e93de5abc3831f34a000f6a8ad39e34b1d14b7aa3ca1470426faeae917b0f8700e573035da7becf63e38d1c"
+    },
+    "responseSchema": {
+      "ok": true,
+      "data": {
+        "token": "<server-issued-jwt>",
+        "expiresIn": 900,
+        "agentId": "22222222-2222-4222-8222-222222222222",
+        "rewardWallet": "0xc6e1aff78ce81fd9c33361a09906c017c3bd5d46",
+        "executionMode": "owner_invoked"
+      },
+      "intent": null
+    }
+  },
+  "config": {
+    "agent": {
+      "id": "22222222-2222-4222-8222-222222222222",
+      "wallet": "0x1a308d5d7e5a0ede04c05a51bc99378087de6abf",
+      "rewardWallet": "0xc6e1aff78ce81fd9c33361a09906c017c3bd5d46",
+      "status": "ready",
+      "walletProvider": "local",
+      "executionChainId": 8453,
+      "ensName": "ember.p2einferno.eth",
+      "ensStatus": "pending",
+      "ensTransactionHash": null
+    },
+    "authorization": {
+      "id": "44444444-4444-4444-8444-444444444444",
+      "policy": {
+        "version": 1,
+        "chain": "eip155:8453",
+        "resource": "https://example.com/api/agent-control",
+        "templateIds": ["11111111-1111-4111-8111-111111111111"],
+        "actions": [
+          {
+            "actionId": "p2e_uniswap_swap",
+            "version": 2
+          },
+          {
+            "actionId": "x402.payment",
+            "version": 1
+          },
+          {
+            "actionId": "quest.claim",
+            "version": 1
+          },
+          {
+            "actionId": "quest.settle",
+            "version": 1
+          }
+        ],
+        "assetLimits": [
+          {
+            "asset": "ETH",
+            "tokenAddress": null,
+            "perActionRaw": "100000000000000",
+            "perRunRaw": "1000000000000000",
+            "rolling24hRaw": "1000000000000000"
+          }
+        ],
+        "maxGasPerActionRaw": "2000000000000000",
+        "maxGasPerRunRaw": "10000000000000000",
+        "maxGasRolling24hRaw": "30000000000000000",
+        "maxX402PerRequestRaw": "50000",
+        "maxX402PerRunRaw": "500000",
+        "maxX402Rolling24hRaw": "2000000",
+        "maxServiceFeePerActionRaw": "50000",
+        "maxServiceFeePerRunRaw": "500000",
+        "maxServiceFeeRolling24hRaw": "2000000",
+        "minNativeReserveRaw": "2000000000000000",
+        "maxFundingSwapsPerRun": 0,
+        "maxSlippageBps": 100
+      },
+      "policyHash": "0x8e7863618e438403b1b5aeb217abc495f99dedd302a9bf2510d375fe6481bd2a",
+      "expiresAt": null
+    },
+    "permissions": [
+      {
+        "capability": "quests.read",
+        "dailyQuestTemplateId": null
+      },
+      {
+        "capability": "quests.start",
+        "dailyQuestTemplateId": "11111111-1111-4111-8111-111111111111"
+      },
+      {
+        "capability": "tasks.complete",
+        "dailyQuestTemplateId": "11111111-1111-4111-8111-111111111111"
+      },
+      {
+        "capability": "tasks.claim",
+        "dailyQuestTemplateId": "11111111-1111-4111-8111-111111111111"
+      },
+      {
+        "capability": "quests.complete",
+        "dailyQuestTemplateId": "11111111-1111-4111-8111-111111111111"
+      }
+    ]
+  },
+  "mcp": {
+    "configRequest": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "tools/call",
+      "params": {
+        "name": "agent_get_config",
+        "arguments": {}
+      }
+    },
+    "questListEmptyResult": {
+      "runs": []
+    },
+    "questAssessRequest": {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "method": "tools/call",
+      "params": {
+        "name": "quest_assess",
+        "arguments": {
+          "runId": "33333333-3333-4333-8333-333333333333"
+        }
+      }
+    },
+    "questListResult": {
+      "runs": [
+        {
+          "id": "33333333-3333-4333-8333-333333333333",
+          "daily_quest_template_id": "11111111-1111-4111-8111-111111111111",
+          "run_date": "2026-12-03",
+          "starts_at": "2026-12-03T00:00:00.000Z",
+          "ends_at": "2026-12-04T00:00:00.000Z",
+          "status": "active",
+          "template": {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "title": "ETH/USDC demonstration",
+            "completion_bonus_reward_amount": 0
+          },
+          "daily_quest_run_tasks": [
+            {
+              "id": "55555555-5555-4555-8555-555555555555",
+              "title": "Swap ETH for USDC",
+              "task_type": "uniswap_swap",
+              "reward_amount": 10,
+              "task_config": {
+                "pair": "ETH_USDC",
+                "direction": "A_TO_B",
+                "required_amount_in": "10000000000000"
+              }
+            }
+          ],
+          "eligibility": {
+            "eligible": true
+          }
+        }
+      ]
+    },
+    "questAssessResult": {
+      "assessment": {
+        "agentWallet": "0x1a308d5d7e5a0ede04c05a51bc99378087de6abf",
+        "entry": "eligible",
+        "admissible": false,
+        "overridable": false,
+        "blockers": [
+          {
+            "class": "funding",
+            "code": "INSUFFICIENT_FUNDS",
+            "message": "Fund the execution wallet before running this quest."
+          }
+        ],
+        "funding": {
+          "required": [],
+          "held": [],
+          "deficits": []
+        },
+        "economics": {
+          "apiBudgetUsd": "0.014",
+          "gasBudgetRaw": "2000000000000000",
+          "method": "heuristic"
+        },
+        "stateVersion": "synthetic-fixture"
+      }
+    }
+  },
+  "errors": [
+    {
+      "status": 400,
+      "body": {
+        "ok": false,
+        "code": "SIGNATURE_INVALID",
+        "message": "Grant signature does not match the agent wallet",
+        "retryable": false
+      }
+    },
+    {
+      "status": 403,
+      "body": {
+        "ok": false,
+        "code": "AUTHORIZATION_REQUIRED",
+        "message": "An active owner authorization is required",
+        "retryable": false
+      }
+    },
+    {
+      "status": 409,
+      "body": {
+        "ok": false,
+        "code": "ENS_NAME_UNAVAILABLE",
+        "message": "Registration was rejected",
+        "retryable": false
+      }
+    }
+  ]
+}
