@@ -1,6 +1,10 @@
-import { decodeEventLog, isAddressEqual, type Hex } from "viem";
+import { decodeEventLog, isAddressEqual, parseAbi, type Hex } from "viem";
 import { ERC20_TRANSFER_EVENT } from "@vendor/blockchain/abi-definitions";
 import { assetAmount, type Asset, type AssetAmount } from "./actions/types";
+
+const WRAPPED_NATIVE_WITHDRAWAL_EVENT = parseAbi([
+  "event Withdrawal(address indexed src, uint256 wad)",
+]);
 
 export interface ReceiptLog {
   address: string;
@@ -12,6 +16,11 @@ export interface KnownToken {
   asset: Asset;
   tokenAddress: `0x${string}`;
   decimals: number;
+}
+
+export interface NativeUnwrap {
+  wrappedToken: `0x${string}`;
+  unwrapper: `0x${string}`;
 }
 
 function inboundTransfer(
@@ -32,12 +41,38 @@ function inboundTransfer(
   }
 }
 
-// Native ETH leaves no Transfer log, so an action paying out ETH reports null.
+function unwrappedNative(
+  logs: readonly ReceiptLog[],
+  unwrap: NativeUnwrap,
+): bigint {
+  let total = 0n;
+  for (const log of logs) {
+    if (!isAddressEqual(log.address as `0x${string}`, unwrap.wrappedToken)) {
+      continue;
+    }
+    try {
+      const decoded = decodeEventLog({
+        abi: WRAPPED_NATIVE_WITHDRAWAL_EVENT,
+        data: log.data,
+        topics: log.topics as [Hex, ...Hex[]],
+      });
+      if (isAddressEqual(decoded.args.src, unwrap.unwrapper)) {
+        total += decoded.args.wad;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return total;
+}
+
+// Native ETH leaves no Transfer log, so it is read from the wrapped-token withdrawal the router sweeps to the wallet.
 export function receivedFromLogs(
   logs: readonly ReceiptLog[],
   wallet: `0x${string}`,
   tokens: readonly KnownToken[],
   spentAsset?: Asset,
+  nativeOut?: NativeUnwrap,
 ): AssetAmount | null {
   const totals = new Map<Asset, bigint>();
 
@@ -56,5 +91,21 @@ export function receivedFromLogs(
       return assetAmount(token.asset, raw, token.decimals, token.tokenAddress);
     }
   }
+
+  if (nativeOut && spentAsset !== "ETH") {
+    const native = unwrappedNative(logs, nativeOut);
+    if (native > 0n) return assetAmount("ETH", native, 18, null);
+  }
   return null;
+}
+
+export interface GasReceipt {
+  gasUsed: bigint;
+  effectiveGasPrice: bigint;
+  l1Fee?: bigint | null;
+}
+
+// Base charges each transaction an L1 data fee on top of its L2 execution gas.
+export function receiptGasCost(receipt: GasReceipt): bigint {
+  return receipt.gasUsed * receipt.effectiveGasPrice + (receipt.l1Fee ?? 0n);
 }

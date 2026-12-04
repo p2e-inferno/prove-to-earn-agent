@@ -124,8 +124,28 @@ export const actionPurposeSchema = z.discriminatedUnion("kind", [
       resolves: z.array(requirementReferenceSchema).min(1),
     })
     .strict(),
+  z
+    .object({ kind: z.literal("maintenance"), rebalanceId: z.string().uuid() })
+    .strict(),
 ]);
 export type ActionPurpose = z.infer<typeof actionPurposeSchema>;
+export type QuestActionPurpose = Exclude<
+  ActionPurpose,
+  { kind: "maintenance" }
+>;
+
+// Quest planning never produces a maintenance action; seeing one there is a wiring error.
+export function questPurpose(purpose: ActionPurpose): QuestActionPurpose {
+  if (purpose.kind === "maintenance") {
+    throw new Error("MAINTENANCE_PURPOSE_IN_QUEST");
+  }
+  return purpose;
+}
+
+export function questTaskId(purpose: ActionPurpose): string {
+  const quest = questPurpose(purpose);
+  return quest.kind === "quest_task" ? quest.taskId : quest.forTaskId;
+}
 
 export const blockerSchema = z
   .object({

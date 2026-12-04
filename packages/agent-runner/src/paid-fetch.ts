@@ -1,11 +1,17 @@
 import { randomUUID } from "crypto";
 import { z } from "zod";
+import { canonicalize } from "json-canonicalize";
 import { x402Client, x402HTTPClient } from "@x402/core/client";
 import type { PaymentPayload } from "@x402/core/types";
 import { registerExactEvmScheme } from "@x402/evm/exact/client";
 import { AGENTKIT, type AgentkitExtension } from "@worldcoin/agentkit-core";
 import { createAgentkitClient } from "@worldcoin/agentkit";
+import { getLogger } from "@vendor/logger";
+import { IDEMPOTENT_REPLAY_HEADER } from "@/packages/agent-gateway/src/codes";
 import type { AgentWallet } from "./wallet";
+import { AGENT_SETTLEMENT_TIMEOUT_MS, agentFetch } from "./timeouts";
+
+const log = getLogger("agent-runner:paid-fetch");
 
 export interface PaidFetchOptions {
   method?: "GET" | "POST";
@@ -15,6 +21,15 @@ export interface PaidFetchOptions {
   maxPaymentRaw?: string;
   paymentLifecycle?: X402PaymentLifecycle;
   discountEligibility?: WorldDiscountEligibility;
+  /** A signed payment was sent but its settlement is not known. */
+  onUncertainPayment?: (payment: UncertainPayment) => void;
+}
+
+export interface UncertainPayment {
+  idempotencyKey: string;
+  amountRaw: string;
+  savedAmountRaw?: string;
+  discounted: boolean;
 }
 
 // Must come from trusted server state; "unverified" skips identity-gated pricing.
@@ -23,15 +38,50 @@ export type WorldDiscountEligibility = "verified" | "unverified" | "unknown";
 export interface X402PaymentLifecycle {
   beforePayment(input: {
     url: string;
+    method: "GET" | "POST";
+    body?: unknown;
     idempotencyKey: string;
     phase: "discount" | "full";
     amountRaw: string;
-  }): Promise<{ reservationId: string }>;
+  }): Promise<{
+    reservationId: string;
+    /**
+     * Trustworthy evidence — e.g. the resource's own durable
+     * request-idempotency ledger — that this exact logical request already
+     * completed remotely, with the local reservation already reconciled to
+     * match. When set, paidFetch must not sign or send a new payment; it
+     * returns this result to the caller as-is instead.
+     */
+    recovered?: { status: number; body: unknown };
+  }>;
   paymentResult(input: {
     reservationId: string;
     settled: boolean;
+    /** Why it did not settle, when it is known not to have. */
+    unsettledReason?: X402UnsettledReason;
   }): Promise<void>;
+  /**
+   * Settle, once, the earlier reservation for a request the gateway replayed as
+   * completed. Returns what to account now, or null when it was already accounted.
+   */
+  reconcileReplay?(input: {
+    url: string;
+    method: "GET" | "POST";
+    body: unknown;
+    idempotencyKey: string;
+    excludeReservationId?: string;
+  }): Promise<{ amountRaw: string; discounted: boolean } | null>;
 }
+
+// Only handler_failed proves no charge: x402 cancels settlement when the handler answers 400 or above.
+// "replayed" means the gateway answered from its ledger, so this signed payment never reached settlement.
+export type X402UnsettledReason =
+  | "handler_failed"
+  | "rejected"
+  | "not_sent"
+  | "replayed";
+
+export type X402Settlement = "settled" | "unsettled" | "unknown";
 
 export interface PaidFetchResult<T = unknown> {
   status: number;
@@ -42,11 +92,18 @@ export interface PaidFetchResult<T = unknown> {
   retryable?: boolean;
   data?: T;
   intent?: unknown;
+  /** True only when the payment is known to have settled. */
   paid: boolean;
   discounted: boolean;
   paidAmountRaw?: string;
   /** Full price minus what was paid, when the World discount was honoured. */
   savedAmountRaw?: string;
+  /** Present whenever a signed payment was sent with the request. */
+  settlement?: X402Settlement;
+  /** The gateway answered from its request ledger instead of running the request. */
+  replay?: "completed" | "failed";
+  /** The payment counted here was settled by an earlier attempt of this request. */
+  recoveredPayment?: boolean;
 }
 
 /** The server stamps its mode onto the declaration it sends with each 402. */
@@ -102,6 +159,10 @@ function baseHeaders(options: PaidFetchOptions): Record<string, string> {
   }
   headers["idempotency-key"] = options.idempotencyKey ?? randomUUID();
   return headers;
+}
+
+function serializeRequestBody(body: unknown): string {
+  return canonicalize(body);
 }
 
 function readAgentkitExtension(
@@ -216,22 +277,80 @@ async function reservePayment(
   }
   return options.paymentLifecycle.beforePayment({
     url,
+    method: options.method ?? "GET",
+    body: options.body ?? null,
     idempotencyKey: headers["idempotency-key"]!,
     phase,
     amountRaw,
   });
 }
 
+/** Builds a `PaidFetchResult` from evidence recovered out-of-band, without
+ * ever constructing or dereferencing a real `Response` object. */
+function resultFromRecovered<T>(
+  recovered: { status: number; body: unknown },
+  paidAmountRaw: string | undefined,
+  discounted: boolean,
+): PaidFetchResult<T> {
+  const body = responseEnvelopeSchema.safeParse(recovered.body);
+  if (!body.success) {
+    return {
+      status: recovered.status,
+      ok: false,
+      code: "INVALID_RESPONSE",
+      message: "The recovered response was malformed.",
+      retryable: false,
+      paid: true,
+      discounted,
+      ...(paidAmountRaw ? { paidAmountRaw } : {}),
+    };
+  }
+  return {
+    status: recovered.status,
+    ok: body.data.ok === true,
+    code: body.data.code,
+    category: body.data.category as PaidFetchResult["category"],
+    message: body.data.message,
+    retryable: body.data.retryable === true,
+    data: (body.data.data ?? undefined) as T | undefined,
+    intent: body.data.intent ?? null,
+    paid: true,
+    discounted,
+    settlement: "settled",
+    ...(paidAmountRaw ? { paidAmountRaw } : {}),
+  };
+}
+
 async function recordPaymentResult(
   options: PaidFetchOptions,
   reservation: { reservationId: string } | null,
   settled: boolean,
+  unsettledReason?: X402UnsettledReason,
 ) {
   if (!reservation || !options.paymentLifecycle) return;
   await options.paymentLifecycle.paymentResult({
     reservationId: reservation.reservationId,
     settled,
+    ...(!settled && unsettledReason ? { unsettledReason } : {}),
   });
+}
+
+// An unknown outcome is left reserved, so the lifecycle's own reconciliation decides it later.
+async function recordSettlement(
+  options: PaidFetchOptions,
+  reservation: { reservationId: string } | null,
+  read: PaidRead<unknown>,
+) {
+  if (read.result.settlement === "settled") {
+    await recordPaymentResult(options, reservation, true);
+  } else if (read.result.settlement === "unsettled") {
+    await recordPaymentResult(
+      options,
+      reservation,
+      false,
+      read.unsettledReason ?? "rejected",
+    );
+  }
 }
 
 /**
@@ -259,15 +378,20 @@ export async function paidFetch<T = unknown>(
     method,
     headers,
     ...(method !== "GET" && options.body !== undefined
-      ? { body: JSON.stringify(options.body) }
+      ? { body: serializeRequestBody(options.body) }
       : {}),
   };
 
   const http = httpClient(wallet);
 
-  const response = await fetch(url, init);
+  const response = await agentFetch(url, init);
   if (response.status !== 402) {
-    return toResult<T>(response, false, false);
+    return accountReplay(
+      options,
+      url,
+      headers,
+      await toResult<T>(response, UNPAID),
+    );
   }
 
   const readQuote = async (res: Response): Promise<PaymentRequired> => {
@@ -281,6 +405,9 @@ export async function paidFetch<T = unknown>(
     );
   };
 
+  const rejectionReason = async (res: Response): Promise<string | null> =>
+    (await readQuote(res).catch(() => null))?.error ?? null;
+
   let paymentRequired = await readQuote(response);
   const extension =
     options.discountEligibility === "unverified"
@@ -293,7 +420,7 @@ export async function paidFetch<T = unknown>(
   // already given.
   if (extension && (mode?.type === "free" || mode?.type === "free-trial")) {
     try {
-      const granted = await fetch(url, {
+      const granted = await agentFetch(url, {
         ...init,
         headers: {
           ...headers,
@@ -301,7 +428,12 @@ export async function paidFetch<T = unknown>(
         },
       });
       if (granted.status !== 402) {
-        return toResult<T>(granted, false, true);
+        return accountReplay(
+          options,
+          url,
+          headers,
+          await toResult<T>(granted, { signed: false, discounted: true }),
+        );
       }
       // Trial exhausted. That challenge is spent, so pay against the fresh
       // quote without an identity header rather than replaying a used nonce.
@@ -332,6 +464,13 @@ export async function paidFetch<T = unknown>(
           "discount",
           discountedQuote.accepts?.[0]?.amount,
         );
+        if (reservation?.recovered) {
+          return resultFromRecovered<T>(
+            reservation.recovered,
+            discountedQuote.accepts?.[0]?.amount,
+            true,
+          );
+        }
         let payload: PaymentPayload | null;
         let discountedAmountRaw: string | undefined;
         try {
@@ -347,37 +486,58 @@ export async function paidFetch<T = unknown>(
             paymentRequired,
           );
         } catch {
-          await recordPaymentResult(options, reservation, false);
+          await recordPaymentResult(options, reservation, false, "not_sent");
           payload = null;
         }
         if (payload) {
-          const discountedResponse = await fetch(url, {
-            ...init,
-            headers: {
-              ...headers,
-              [AGENTKIT]: identityHeader,
-              ...http.encodePaymentSignatureHeader(payload),
+          const savedAmountRaw = amountDifference(
+            paymentRequired.accepts?.[0]?.amount,
+            discountedAmountRaw,
+          );
+          const sent = {
+            amountRaw: discountedAmountRaw ?? "",
+            ...(savedAmountRaw ? { savedAmountRaw } : {}),
+            discounted: true,
+          };
+          const discountedResponse = await signedFetch(
+            url,
+            {
+              ...init,
+              headers: {
+                ...headers,
+                [AGENTKIT]: identityHeader,
+                ...http.encodePaymentSignatureHeader(payload),
+              },
             },
-          });
+            options,
+            headers,
+            sent,
+          );
 
+          // A non-402 answer is final for this request: a handler error is not a cue to pay full price.
           if (discountedResponse.status !== 402) {
-            await recordPaymentResult(options, reservation, true);
-            const paidAmountRaw = discountedAmountRaw;
-            return toResult<T>(
-              discountedResponse,
-              true,
-              true,
-              paidAmountRaw,
-              amountDifference(
-                paymentRequired.accepts?.[0]?.amount,
-                paidAmountRaw,
-              ),
-            );
+            const read = await readPaidResponse<T>(discountedResponse, {
+              signed: true,
+              discounted: true,
+              amountRaw: discountedAmountRaw,
+              savedAmountRaw,
+            });
+            return finishSigned(read, options, url, headers, reservation, sent);
           }
-          await recordPaymentResult(options, reservation, false);
-          const fullPriceChallenge = await fetch(url, init);
+          await recordPaymentResult(options, reservation, false, "rejected");
+          log.debug("x402 discounted payment rejected", {
+            route: new URL(url).pathname,
+            reason: await rejectionReason(discountedResponse),
+            amountRaw: discountedAmountRaw,
+          });
+          const fullPriceChallenge = await agentFetch(url, init);
           if (fullPriceChallenge.status !== 402) {
-            return toResult<T>(fullPriceChallenge, false, false);
+            return accountReplay(
+              options,
+              url,
+              headers,
+              await toResult<T>(fullPriceChallenge, UNPAID),
+            );
           }
           paymentRequired = await readQuote(fullPriceChallenge);
         }
@@ -395,24 +555,47 @@ export async function paidFetch<T = unknown>(
     "full",
     paymentRequired.accepts?.[0]?.amount,
   );
+  if (reservation?.recovered) {
+    return resultFromRecovered<T>(
+      reservation.recovered,
+      paymentRequired.accepts?.[0]?.amount,
+      false,
+    );
+  }
   let payload;
   try {
     payload = await http.createPaymentPayload(paymentRequired);
   } catch (error) {
-    await recordPaymentResult(options, reservation, false);
+    await recordPaymentResult(options, reservation, false, "not_sent");
     throw error;
   }
-  const paidResponse = await fetch(url, {
-    ...init,
-    headers: { ...headers, ...http.encodePaymentSignatureHeader(payload) },
-  });
-  await recordPaymentResult(options, reservation, paidResponse.status !== 402);
-  return toResult<T>(
-    paidResponse,
-    true,
-    false,
-    paymentRequired.accepts?.[0]?.amount,
+  const sent = {
+    amountRaw: paymentRequired.accepts?.[0]?.amount ?? "",
+    discounted: false,
+  };
+  const paidResponse = await signedFetch(
+    url,
+    {
+      ...init,
+      headers: { ...headers, ...http.encodePaymentSignatureHeader(payload) },
+    },
+    options,
+    headers,
+    sent,
   );
+  if (paidResponse.status === 402) {
+    log.warn("x402 payment rejected", {
+      route: new URL(url).pathname,
+      reason: await rejectionReason(paidResponse),
+      amountRaw: paymentRequired.accepts?.[0]?.amount,
+    });
+  }
+  const read = await readPaidResponse<T>(paidResponse, {
+    signed: true,
+    discounted: false,
+    amountRaw: paymentRequired.accepts?.[0]?.amount,
+  });
+  return finishSigned(read, options, url, headers, reservation, sent);
 }
 
 function amountDifference(
@@ -431,59 +614,284 @@ function amountDifference(
   return saved > 0n ? saved.toString() : undefined;
 }
 
+const RESPONSE_PREVIEW_CHARS = 200;
+
+type ReadBody = {
+  parsed: unknown;
+  length: number | null;
+  preview: string | null;
+  error: string | null;
+};
+
+async function readResponseBody(response: Response): Promise<ReadBody> {
+  let raw: string;
+  try {
+    raw = await response.text();
+  } catch (error) {
+    return {
+      parsed: null,
+      length: null,
+      preview: null,
+      error: `body read failed: ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`,
+    };
+  }
+  const preview = raw.slice(0, RESPONSE_PREVIEW_CHARS);
+  try {
+    return {
+      parsed: JSON.parse(raw),
+      length: raw.length,
+      preview,
+      error: null,
+    };
+  } catch (error) {
+    return {
+      parsed: null,
+      length: raw.length,
+      preview,
+      error: `json parse failed: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+// Evidence for a response the gateway reported as sent but the runner could not read.
+function logUnreadableResponse(
+  response: Response,
+  read: ReadBody,
+  context: { paid: boolean; discounted: boolean },
+  schemaError?: z.ZodError,
+) {
+  let route: string | null = null;
+  try {
+    route = response.url ? new URL(response.url).pathname : null;
+  } catch {
+    route = null;
+  }
+  log.warn("Unreadable gateway response", {
+    route,
+    status: response.status,
+    contentType: response.headers.get("content-type"),
+    contentLength: response.headers.get("content-length"),
+    contentEncoding: response.headers.get("content-encoding"),
+    bodyLength: read.length,
+    bodyUsed: response.bodyUsed,
+    error:
+      read.error ??
+      `envelope mismatch: ${schemaError?.issues
+        .slice(0, 3)
+        .map((issue) => `${issue.path.join(".") || "(root)"} ${issue.message}`)
+        .join("; ")}`,
+    ...context,
+  });
+  log.debug("Unreadable gateway response preview", {
+    route,
+    preview: read.preview,
+  });
+}
+
+interface ResponseContext {
+  signed: boolean;
+  discounted: boolean;
+  amountRaw?: string;
+  savedAmountRaw?: string;
+}
+
+const UNPAID: ResponseContext = { signed: false, discounted: false };
+
+interface PaidRead<T> {
+  result: PaidFetchResult<T>;
+  unsettledReason?: X402UnsettledReason;
+}
+
+function settlementReceipt(response: Response): { success?: unknown } | null {
+  const raw =
+    response.headers.get("PAYMENT-RESPONSE") ??
+    response.headers.get("X-PAYMENT-RESPONSE");
+  if (!raw) return null;
+  try {
+    const decoded = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
+    return decoded && typeof decoded === "object" ? decoded : {};
+  } catch {
+    return {};
+  }
+}
+
+function replayOf(response: Response): "completed" | "failed" | undefined {
+  const marker = response.headers.get(IDEMPOTENT_REPLAY_HEADER);
+  return marker === "completed" || marker === "failed" ? marker : undefined;
+}
+
+// A completed replay is the earlier attempt's payment: account it once, from the reservation ledger.
+async function accountReplay<T>(
+  options: PaidFetchOptions,
+  url: string,
+  headers: Record<string, string>,
+  result: PaidFetchResult<T>,
+  excludeReservationId?: string,
+): Promise<PaidFetchResult<T>> {
+  const reconcile = options.paymentLifecycle?.reconcileReplay;
+  if (result.replay !== "completed" || !reconcile) return result;
+  const recovered = await reconcile.call(options.paymentLifecycle, {
+    url,
+    method: options.method ?? "GET",
+    body: options.body ?? null,
+    idempotencyKey: headers["idempotency-key"]!,
+    ...(excludeReservationId ? { excludeReservationId } : {}),
+  });
+  return recovered
+    ? {
+        ...result,
+        paid: true,
+        discounted: recovered.discounted,
+        paidAmountRaw: recovered.amountRaw,
+        recoveredPayment: true,
+      }
+    : result;
+}
+
+function reportUncertain(
+  options: PaidFetchOptions,
+  headers: Record<string, string>,
+  sent: Omit<UncertainPayment, "idempotencyKey">,
+) {
+  if (!sent.amountRaw || !/^\d+$/.test(sent.amountRaw)) return;
+  options.onUncertainPayment?.({
+    idempotencyKey: headers["idempotency-key"]!,
+    ...sent,
+  });
+}
+
+async function signedFetch(
+  url: string,
+  init: RequestInit,
+  options: PaidFetchOptions,
+  headers: Record<string, string>,
+  sent: Omit<UncertainPayment, "idempotencyKey">,
+): Promise<Response> {
+  try {
+    return await agentFetch(url, init, AGENT_SETTLEMENT_TIMEOUT_MS);
+  } catch (error) {
+    // The payment may have settled even though no answer arrived.
+    reportUncertain(options, headers, sent);
+    throw error;
+  }
+}
+
+async function finishSigned<T>(
+  read: PaidRead<T>,
+  options: PaidFetchOptions,
+  url: string,
+  headers: Record<string, string>,
+  reservation: { reservationId: string } | null,
+  sent: Omit<UncertainPayment, "idempotencyKey">,
+): Promise<PaidFetchResult<T>> {
+  // Earlier settlement evidence is reconciled before this attempt's own reservation is touched.
+  const result = await accountReplay(
+    options,
+    url,
+    headers,
+    read.result,
+    reservation?.reservationId,
+  );
+  await recordSettlement(options, reservation, read);
+  if (read.result.settlement === "unknown") {
+    reportUncertain(options, headers, sent);
+  }
+  return result;
+}
+
+// @x402/next releases a handler's answer only after settlement, and cancels settlement for any answer of 400 or above.
+function settlementOf(
+  response: Response,
+  answeredByGateway: boolean,
+): { settlement: X402Settlement; reason?: X402UnsettledReason } {
+  if (response.status === 402) {
+    return { settlement: "unsettled", reason: "rejected" };
+  }
+  const receipt = settlementReceipt(response);
+  if (receipt) {
+    if (receipt.success === true) return { settlement: "settled" };
+    if (receipt.success === false) {
+      return { settlement: "unsettled", reason: "rejected" };
+    }
+    return { settlement: "unknown" };
+  }
+  if (replayOf(response))
+    return { settlement: "unsettled", reason: "replayed" };
+  if (response.status < 400) return { settlement: "settled" };
+  return answeredByGateway
+    ? { settlement: "unsettled", reason: "handler_failed" }
+    : { settlement: "unknown" };
+}
+
 async function toResult<T>(
   response: Response,
-  paid: boolean,
-  discounted: boolean,
-  paidAmountRaw?: string,
-  savedAmountRaw?: string,
+  context: ResponseContext,
 ): Promise<PaidFetchResult<T>> {
-  const amounts = {
-    ...(paidAmountRaw ? { paidAmountRaw } : {}),
-    ...(savedAmountRaw ? { savedAmountRaw } : {}),
+  return (await readPaidResponse<T>(response, context)).result;
+}
+
+async function readPaidResponse<T>(
+  response: Response,
+  context: ResponseContext,
+): Promise<PaidRead<T>> {
+  const read = await readResponseBody(response);
+  const body = responseEnvelopeSchema.safeParse(read.parsed);
+  const outcome = context.signed
+    ? settlementOf(response, body.success && typeof body.data.ok === "boolean")
+    : null;
+  const paid = outcome?.settlement === "settled";
+  // A discount is only real once the short payment it priced has settled.
+  const discounted = context.discounted && (!context.signed || paid);
+  const facts = {
+    paid,
+    discounted,
+    ...(paid && context.amountRaw ? { paidAmountRaw: context.amountRaw } : {}),
+    ...(paid && context.savedAmountRaw
+      ? { savedAmountRaw: context.savedAmountRaw }
+      : {}),
+    ...(outcome ? { settlement: outcome.settlement } : {}),
+    ...(replayOf(response) ? { replay: replayOf(response) } : {}),
   };
-  const body = responseEnvelopeSchema.safeParse(
-    await response.json().catch(() => null),
-  );
+  const unsettledReason = outcome?.reason;
+  const rejected = context.signed && response.status === 402;
   if (!body.success) {
+    logUnreadableResponse(response, read, { paid, discounted }, body.error);
     return {
-      status: response.status,
-      ok: false,
-      code: "INVALID_RESPONSE",
-      message: "The server returned a malformed JSON response.",
-      retryable: response.status >= 500,
-      paid,
-      discounted,
-      ...amounts,
+      result: {
+        status: response.status,
+        ok: false,
+        code: "INVALID_RESPONSE",
+        message: "The server returned a malformed JSON response.",
+        retryable: response.status >= 500,
+        ...facts,
+      },
+      ...(unsettledReason ? { unsettledReason } : {}),
     };
   }
   return {
-    status: response.status,
-    ok: body.data.ok === true,
-    code:
-      body.data.code ??
-      (paid && response.status === 402
-        ? "X402_PAYMENT_VALIDATION_FAILED"
-        : undefined),
-    category:
-      typeof body.data.category === "string"
-        ? (body.data.category as PaidFetchResult["category"])
-        : paid && response.status === 402
-          ? "payment"
-          : undefined,
-    message:
-      body.data.message ??
-      (paid && response.status === 402
-        ? "The x402 validator rejected the signed payment."
-        : undefined),
-    retryable:
-      body.data.retryable === true ||
-      (paid && response.status === 402 ? false : undefined),
-    data: (body.data.data ?? undefined) as T | undefined,
-    intent: body.data.intent ?? null,
-    paid,
-    discounted,
-    ...amounts,
+    result: {
+      status: response.status,
+      ok: body.data.ok === true,
+      code:
+        body.data.code ??
+        (rejected ? "X402_PAYMENT_VALIDATION_FAILED" : undefined),
+      category:
+        typeof body.data.category === "string"
+          ? (body.data.category as PaidFetchResult["category"])
+          : rejected
+            ? "payment"
+            : undefined,
+      message:
+        body.data.message ??
+        (rejected
+          ? "The x402 validator rejected the signed payment."
+          : undefined),
+      retryable: body.data.retryable === true || (rejected ? false : undefined),
+      data: (body.data.data ?? undefined) as T | undefined,
+      intent: body.data.intent ?? null,
+      ...facts,
+    },
+    ...(unsettledReason ? { unsettledReason } : {}),
   };
 }
 

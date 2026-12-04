@@ -2,7 +2,13 @@
  * @jest-environment node
  */
 
-import { ensureSwapApprovals, ensureErc20Allowance } from "./approvals";
+import {
+  ensureSwapApprovals,
+  ensureErc20Allowance,
+  executeApprovals,
+  planErc20Allowance,
+  planSwapApprovals,
+} from "./approvals";
 import { UNISWAP_ADDRESSES } from "@vendor/uniswap/constants";
 import type { AgentWallet } from "./wallet";
 
@@ -192,6 +198,40 @@ describe("ensureErc20Allowance", () => {
     ]);
     expect(approveCall(sendTransaction, 1).data).toContain(
       MAX_UINT256.toString(16),
+    );
+  });
+});
+
+describe("approval planning", () => {
+  it("plans reset, approve and a near-expiry router refresh without sending", async () => {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const { wallet, sendTransaction } = makeWallet({
+      erc20Allowance: 1n,
+      permit2Allowance: {
+        amount: MAX_UINT160,
+        expiration: nowSeconds + 60,
+        nonce: 0,
+      },
+    });
+    const planned = await planSwapApprovals(wallet, TOKEN_IN, 1_000n, false);
+
+    expect(planned.map((p) => p.step)).toEqual([
+      "erc20-permit2-reset",
+      "erc20-permit2",
+      "permit2-router",
+    ]);
+    expect(planned[2]?.call.to).toBe(UNISWAP_ADDRESSES.permit2);
+    expect(sendTransaction).not.toHaveBeenCalled();
+  });
+
+  it("executes exactly the planned calls in order", async () => {
+    const { wallet, sendTransaction } = makeWallet({ spenderAllowance: 500n });
+    const planned = await planErc20Allowance(wallet, TOKEN_IN, SPENDER, 1_000n);
+    const steps = await executeApprovals(wallet, planned);
+
+    expect(steps.map((s) => s.step)).toEqual(planned.map((p) => p.step));
+    expect(sendTransaction.mock.calls.map((c) => c[0])).toEqual(
+      planned.map((p) => p.call),
     );
   });
 });

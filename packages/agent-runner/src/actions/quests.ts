@@ -42,12 +42,14 @@ function deployLockCall(parsed: DeployLockInput, owner: `0x${string}`) {
       parsed.lockName,
     ],
   });
+  // `initialize`'s `_lockCreator` (owner, above) is already granted manager
+  // status by PublicLock itself — the factory that calls initialize never
+  // becomes a manager. An explicit `addLockManager(owner)` step here is
+  // therefore both redundant and unauthorized (the factory isn't a manager,
+  // so PublicLock's onlyLockManager check on addLockManager reverts it),
+  // which made every deployment through this factory call revert. Only the
+  // factory's own residual manager status (if any) needs renouncing.
   const postDeploy = [
-    encodeFunctionData({
-      abi: ADDITIONAL_LOCK_ABI,
-      functionName: "addLockManager",
-      args: [owner],
-    }),
     encodeFunctionData({
       abi: ADDITIONAL_LOCK_ABI,
       functionName: "renounceLockManager",

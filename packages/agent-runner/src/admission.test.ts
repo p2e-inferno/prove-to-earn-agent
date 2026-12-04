@@ -15,6 +15,7 @@ function observation(input: {
   requirements?: Partial<Record<Asset, string>>;
   ownerBlockers?: Array<{ taskId: string; code: string; message: string }>;
   fatalBlockers?: Array<{ taskId: string; code: string; message: string }>;
+  timeBlockers?: Array<{ taskId: string; code: string; message: string }>;
 }) {
   const held = {
     ETH: 1000000000000000000n,
@@ -43,6 +44,7 @@ function observation(input: {
     candidates: [],
     ownerBlockers: input.ownerBlockers ?? [],
     fatalBlockers: input.fatalBlockers ?? [],
+    timeBlockers: input.timeBlockers ?? [],
   };
 }
 
@@ -101,6 +103,42 @@ it("adds combined task spending to the API reserve", async () => {
   expect(assessment.funding.deficits).toEqual(
     expect.arrayContaining([expect.objectContaining({ asset: "USDC" })]),
   );
+});
+
+it("admits a wallet above the floors even when the run needs more, leaving the rest to the planner", async () => {
+  observe.mockResolvedValue(observation({ balances: { USDC: 25_000n } }));
+  const assessment = await assessAdmission(wallet, config, run);
+  expect(assessment.admissible).toBe(true);
+  expect(assessment.blockers).toEqual([]);
+  expect(assessment.funding.deficits).toEqual([
+    expect.objectContaining({ asset: "USDC" }),
+  ]);
+});
+
+it("blocks a wallet that cannot pay for the first paid calls", async () => {
+  observe.mockResolvedValue(observation({ balances: { USDC: 5_000n } }));
+  const assessment = await assessAdmission(wallet, config, run);
+  expect(assessment.admissible).toBe(false);
+  expect(assessment.overridable).toBe(true);
+  expect(assessment.blockers).toEqual([
+    expect.objectContaining({
+      class: "funding",
+      message: "The wallet needs at least 0.02 USDC to pay for API calls.",
+    }),
+  ]);
+});
+
+it("admits a wallet holding less ETH than the owner's reserve, as long as it can still pay for gas", async () => {
+  observe.mockResolvedValue(
+    observation({ balances: { ETH: 300_000_000_000_000n } }),
+  );
+  const assessment = await assessAdmission(
+    wallet,
+    { ...config, minNativeReserveRaw: "2000000000000000" } as RunnerConfig,
+    run,
+  );
+  expect(assessment.admissible).toBe(true);
+  expect(assessment.blockers).toEqual([]);
 });
 
 it("admits funded tasks after candidate analysis", async () => {
@@ -169,5 +207,49 @@ it("surfaces an owner blocker once funding is sufficient", async () => {
         message: "Do it in the app.",
       },
     ],
+  });
+});
+
+describe("tasks that can only wait", () => {
+  const wait = {
+    code: "VENDOR_SALE_LIMIT_REACHED",
+    message: "Resets at 2026-11-13 14:05 UTC.",
+  };
+  const twoTasks = {
+    daily_quest_run_tasks: [
+      { id: "a", task_type: "swap", title: "A", task_config: {} },
+      { id: "b", task_type: "swap", title: "B", task_config: {} },
+    ],
+  };
+
+  it("blocks admission when every task is waiting", async () => {
+    observe.mockResolvedValue(
+      observation({
+        timeBlockers: [
+          { taskId: "a", ...wait },
+          { taskId: "b", ...wait },
+        ],
+      }),
+    );
+
+    const assessment = await assessAdmission(wallet, config, twoTasks);
+
+    expect(assessment.admissible).toBe(false);
+    expect(assessment.overridable).toBe(false);
+    expect(assessment.blockers).toEqual([
+      expect.objectContaining({ class: "time", taskId: "a", ...wait }),
+      expect.objectContaining({ class: "time", taskId: "b", ...wait }),
+    ]);
+  });
+
+  it("still admits the run while another task can go ahead", async () => {
+    observe.mockResolvedValue(
+      observation({ timeBlockers: [{ taskId: "a", ...wait }] }),
+    );
+
+    const assessment = await assessAdmission(wallet, config, twoTasks);
+
+    expect(assessment.admissible).toBe(true);
+    expect(assessment.blockers).toEqual([]);
   });
 });

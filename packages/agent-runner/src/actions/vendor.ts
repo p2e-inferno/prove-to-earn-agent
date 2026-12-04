@@ -1,6 +1,8 @@
 import { encodeFunctionData } from "viem";
 import { z } from "zod";
 import { DG_TOKEN_VENDOR_ABI } from "@vendor/blockchain/vendor-abi";
+import type { VendorSnapshot } from "@vendor/rebalancing/plan";
+import { readVendorSnapshot } from "@vendor/rebalancing/snapshot";
 import { UNISWAP_ADDRESSES } from "@vendor/uniswap/constants";
 import { estimateBuy, estimateBuyInput, estimateSell } from "@vendor/dg-vendor-math";
 import { ensureErc20Allowance } from "../approvals";
@@ -17,6 +19,7 @@ import {
   zeroGasEconomics,
   type ActionContext,
   type AnalyzeContext,
+  type ReadOnlyAgentWallet,
   type ActionDefinition,
   type ActionResult,
   type Blocker,
@@ -110,6 +113,21 @@ async function readVendor(ctx: AnalyzeContext) {
     hasValidKey: Boolean(hasValidKey),
     blockNumber,
   };
+}
+
+// Reads the latest state rather than a pinned block, which a lagging fallback RPC can refuse.
+export async function readVendorSaleState(
+  wallet: ReadOnlyAgentWallet,
+): Promise<{ vendor: VendorSnapshot; timestamp: bigint } | null> {
+  const client = wallet.publicClient;
+  const [read, block] = await Promise.all([
+    readVendorSnapshot(client, {
+      vendor: vendorAddress(),
+      wallet: wallet.address as `0x${string}`,
+    }),
+    client.getBlock(),
+  ]);
+  return read ? { vendor: read.vendor, timestamp: block.timestamp } : null;
 }
 
 /**
@@ -514,6 +532,18 @@ export const vendorLightUpAction: ActionDefinition<VendorStageInput> = {
   },
 };
 
+// Same reading as VendorVerificationStrategy.getTargetStage, so the agent stops where the verifier is satisfied.
+function verifiedTargetStage(raw: string | number | undefined): number {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return Math.max(1, Math.floor(raw));
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isNaN(parsed)) return Math.max(1, parsed);
+  }
+  return 1;
+}
+
 export const vendorLevelUpAction: ActionDefinition<VendorStageInput> = {
   name: "p2e_vendor_level_up",
   version: 2,
@@ -529,9 +559,7 @@ export const vendorLevelUpAction: ActionDefinition<VendorStageInput> = {
       .object({ target_stage: z.union([z.string(), z.number()]).optional() })
       .passthrough()
       .parse(config).target_stage;
-    return stageInputSchema.parse({
-      targetStage: raw === undefined ? null : Number(raw),
-    });
+    return stageInputSchema.parse({ targetStage: verifiedTargetStage(raw) });
   },
   async analyze(ctx, input) {
     const parsed = stageInputSchema.parse(input);

@@ -2,7 +2,8 @@ import { formatUnits, parseUnits } from "viem";
 import { z } from "zod";
 import { AGENT_REASON_CODES } from "@/packages/agent-gateway/src/codes";
 import { priceFor } from "@/packages/agent-gateway/src/payments/pricing";
-import { GAS_RESERVE_WEI } from "./balances";
+import { getLogger } from "@vendor/logger";
+import { USDC_RESERVE_RAW, gasFloorRaw, operatingNeeds } from "./balances";
 import { observeCandidates } from "./candidates";
 import {
   assetAmount,
@@ -17,6 +18,14 @@ const GAS_SAFETY_FACTOR = 2n;
 const HOPS_PER_SHORTFALL = 2n;
 const DISCOVERY_WINDOWS = 2n;
 const CLAIM_ATTEMPT_BUDGET = 3n;
+const log = getLogger("agent-runner:admission");
+
+function logAssessmentTiming(step: string, startedAt: number) {
+  if (process.env.NODE_ENV === "production") return;
+  log.debug(`[ASSESSMENT_TIMING] ${step}`, {
+    durationMs: Date.now() - startedAt,
+  });
+}
 
 const taskSchema = z
   .object({
@@ -28,14 +37,47 @@ const taskSchema = z
   .passthrough();
 
 export interface AdmissionBlocker {
-  class: "invariant" | "owner" | "funding";
+  class: "invariant" | "owner" | "funding" | "time";
   code: string;
   message: string;
   taskId?: string;
 }
 
+export type EntryStatus = "eligible" | "ineligible" | "unverified";
+
+// A requirement that could not be read is unverified, never eligible; the paid start re-checks it.
+export function entryOf(run: Record<string, unknown>): {
+  entry: EntryStatus;
+  entryUnconfirmed?: string[];
+} {
+  const eligibility = run.eligibility as
+    | { eligible?: unknown; indeterminate?: unknown; unverified?: unknown }
+    | null
+    | undefined;
+  if (eligibility?.indeterminate === true) {
+    return {
+      entry: "unverified",
+      entryUnconfirmed: Array.isArray(eligibility.unverified)
+        ? eligibility.unverified.filter(
+            (item): item is string => typeof item === "string",
+          )
+        : [],
+    };
+  }
+  return { entry: eligibility?.eligible === true ? "eligible" : "ineligible" };
+}
+
+export function joinUnconfirmed(items: string[]): string {
+  return items.length > 1
+    ? `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`
+    : (items[0] ?? "an entry requirement");
+}
+
 export interface AdmissionAssessment {
   agentWallet: string;
+  /** Absent when the run was unavailable for a reason other than entry. */
+  entry?: EntryStatus;
+  entryUnconfirmed?: string[];
   admissible: boolean;
   overridable: boolean;
   blockers: AdmissionBlocker[];
@@ -60,6 +102,9 @@ export function blockedAdmission(
 ): AdmissionAssessment {
   return {
     agentWallet: walletAddress.toLowerCase(),
+    ...(blocker.code === AGENT_REASON_CODES.NOT_ELIGIBLE
+      ? { entry: "ineligible" as const }
+      : {}),
     admissible: false,
     overridable: false,
     blockers: [{ class: blocker.class ?? "invariant", ...blocker }],
@@ -91,10 +136,17 @@ export async function assessAdmission(
   config: RunnerConfig,
   run: Record<string, unknown>,
 ): Promise<AdmissionAssessment> {
+  const startedAt = Date.now();
   const tasks = taskList(run);
+  const observationStartedAt = Date.now();
+  const gasPriceStartedAt = Date.now();
   const [observation, gasPrice] = await Promise.all([
-    observeCandidates({ wallet, config, tasks }),
-    wallet.publicClient.getGasPrice(),
+    observeCandidates({ wallet, config, tasks }).finally(() =>
+      logAssessmentTiming("candidate_observation", observationStartedAt),
+    ),
+    wallet.publicClient
+      .getGasPrice()
+      .finally(() => logAssessmentTiming("gas_price", gasPriceStartedAt)),
   ]);
 
   const assets = ["ETH", "USDC", "UP", "DG"] as const;
@@ -121,7 +173,9 @@ export async function assessAdmission(
       BigInt(observation.assetRequirements[asset]),
     ]),
   ) as Record<Asset, bigint>;
-  requiredRaw.USDC += apiBudget;
+  const operating = operatingNeeds(config, requiredRaw, tasks.length);
+  requiredRaw.ETH = operating.need.ETH;
+  requiredRaw.USDC = operating.need.USDC;
   const shortfalls = assets.filter(
     (asset) => requiredRaw[asset] > heldRaw[asset],
   ).length;
@@ -129,7 +183,6 @@ export async function assessAdmission(
     BigInt(tasks.length) + BigInt(shortfalls) * HOPS_PER_SHORTFALL;
   const gasBudget =
     gasPrice * operations * GAS_PER_OPERATION * GAS_SAFETY_FACTOR;
-  requiredRaw.ETH += gasBudget + GAS_RESERVE_WEI;
 
   const required = assets.map((asset) =>
     assetAmount(
@@ -169,29 +222,40 @@ export async function assessAdmission(
     })),
   ];
 
+  const waiting = new Set(
+    (observation.timeBlockers ?? []).map((blocker) => blocker.taskId),
+  );
+  if (tasks.every((task) => waiting.has(task.id))) {
+    blockers.push(
+      ...(observation.timeBlockers ?? []).map((blocker) => ({
+        class: "time" as const,
+        code: blocker.code,
+        message: blocker.message,
+        taskId: blocker.taskId,
+      })),
+    );
+  }
+
   if (observation.fatalBlockers.length === 0) {
+    // Past these floors the planner swaps UP for whatever else the run needs, and says so when it cannot.
+    const floors = { ETH: gasFloorRaw(config), USDC: USDC_RESERVE_RAW };
     for (const asset of ["ETH", "USDC"] as const) {
-      if (requiredRaw[asset] <= heldRaw[asset]) continue;
-      const deficit = requiredRaw[asset] - heldRaw[asset];
-      const formatted = assetAmount(
-        asset,
-        deficit,
-        heldByAsset[asset].decimals,
-        heldByAsset[asset].tokenAddress as `0x${string}` | null,
-      ).formatted;
+      if (heldRaw[asset] >= floors[asset]) continue;
+      const floor = formatUnits(floors[asset], heldByAsset[asset].decimals);
       blockers.push({
         class: "funding",
         code: AGENT_REASON_CODES.INSUFFICIENT_FUNDING,
         message:
           asset === "ETH"
-            ? `The wallet needs ${formatted} more ETH including its gas reserve.`
-            : `The wallet needs ${formatted} more USDC including API payments.`,
+            ? `The wallet needs at least ${floor} ETH to pay for gas.`
+            : `The wallet needs at least ${floor} USDC to pay for API calls.`,
       });
     }
   }
 
-  return {
+  const assessment: AdmissionAssessment = {
     agentWallet: wallet.address.toLowerCase(),
+    ...entryOf(run),
     admissible: blockers.length === 0,
     overridable:
       blockers.length > 0 &&
@@ -209,4 +273,6 @@ export async function assessAdmission(
     },
     stateVersion: observation.stateVersion,
   };
+  logAssessmentTiming("assessment_total", startedAt);
+  return assessment;
 }

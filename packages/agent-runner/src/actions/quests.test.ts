@@ -3,7 +3,10 @@
  */
 
 import { decodeFunctionData } from "viem";
-import { UNLOCK_FACTORY_ABI } from "@vendor/blockchain/abi-definitions";
+import {
+  UNLOCK_FACTORY_ABI,
+  ADDITIONAL_LOCK_ABI,
+} from "@vendor/blockchain/abi-definitions";
 import { UNLOCK_FACTORY_ADDRESSES } from "@vendor/unlock-factory-addresses";
 import { dailyCheckinAction, deployLockAction, gasDropAction } from "./quests";
 import { resultTxHash, type ActionContext } from "./types";
@@ -99,12 +102,23 @@ describe("deploy_lock", () => {
       abi: UNLOCK_FACTORY_ABI,
       data: sent.data,
     });
+    const initializeCalldata = decoded.args?.[0] as `0x${string}`;
     const postDeploy = decoded.args?.[2] as readonly `0x${string}`[];
 
-    // The factory renounces itself, so no residual authority survives.
-    expect(postDeploy).toHaveLength(2);
-    expect(postDeploy[0]!.toLowerCase()).toContain(
-      AGENT.slice(2).toLowerCase(),
+    // PublicLock's own `initialize` already grants its `_lockCreator` param
+    // manager status — verified against a real Base fork deploy, where an
+    // extra `addLockManager(owner)` postDeploy step reverted (the factory
+    // itself is never a manager, so it can't call addLockManager). The only
+    // postDeploy step left is the factory renouncing its own residual
+    // manager status, so no authority is left with the factory.
+    expect(postDeploy).toHaveLength(1);
+
+    const decodedInitialize = decodeFunctionData({
+      abi: ADDITIONAL_LOCK_ABI,
+      data: initializeCalldata,
+    });
+    expect((decodedInitialize.args?.[0] as string).toLowerCase()).toBe(
+      AGENT.toLowerCase(),
     );
   });
 

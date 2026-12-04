@@ -87,7 +87,7 @@ export const uniswapSwapAction: ActionDefinition<UniswapSwapInput> = {
     const parsed = uniswapSwapInputSchema.parse(input);
     const route = resolveSwapRoute(parsed.pair, parsed.direction);
     const [inputAsset, outputAsset] = assetsFor(parsed.pair, parsed.direction);
-    const balances = await readBalances(ctx.wallet);
+    const balances = await readBalances(ctx.wallet, parsed.pair === "ETH_USDC");
     const requiredRaw = BigInt(parsed.amountInRaw);
     const availableRaw = balances[inputAsset];
     const deficitRaw =

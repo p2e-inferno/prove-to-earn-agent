@@ -1,11 +1,15 @@
-import { createHash } from "crypto";
+import { assertAgentNetwork } from "./network";
+import { createHash, randomUUID } from "crypto";
 import { EAS } from "@ethereum-attestation-service/eas-sdk";
 import { ethers } from "ethers";
 import { canonicalize } from "json-canonicalize";
 import { z } from "zod";
 import { actionIdSchema } from "@p2e/agent-contracts";
+import { UNISWAP_ADDRESSES } from "@vendor/uniswap/constants";
+import { createStaticJsonRpcProvider } from "@vendor/blockchain/static-json-rpc-provider";
 import { AgentSession } from "./session";
 import {
+  deterministicNarrative,
   narrateRun,
   type ActionTimelineEntry,
   type RunFacts,
@@ -16,6 +20,7 @@ import { fetchAgentHistory, summarizeHistory } from "./graph";
 import {
   planAndExecute,
   type OwnerQuestion,
+  type OwnerQuestionFacts,
   type PlannerResult,
 } from "./planner";
 import {
@@ -27,6 +32,8 @@ import { actionForTaskType } from "./actions/registry";
 import {
   actionResultSchema,
   assetAmount,
+  questPurpose,
+  questTaskId,
   resultTxHash,
   type ActionCandidate,
   type Asset,
@@ -34,10 +41,19 @@ import {
   type BoundAction,
 } from "./actions/types";
 import { spendableEth } from "./balances";
-import { receivedFromLogs, type KnownToken } from "./receipts";
+import { issuedKeyTxHash, parseQuestCompletion } from "./completion";
+import { receiptGasCost, receivedFromLogs, type KnownToken } from "./receipts";
 import { attestationUrlSchema, type QuestCompletion } from "./report-schema";
 import { MAX_STEPS } from "./planner";
-import type { AgentWallet, TransactionLifecycle } from "./wallet";
+import {
+  withTransactionLifecycle,
+  type AgentWallet,
+  type TransactionLifecycle,
+} from "./wallet";
+import {
+  ATTESTATION_SIGNATURE_INVALID,
+  PLATFORM_GAS_WALLET_INSUFFICIENT_FUNDS,
+} from "@vendor/attestation-error-codes";
 import type { RunnerConfig } from "./config";
 
 export interface RunOptions {
@@ -45,8 +61,59 @@ export interface RunOptions {
   dryRun?: boolean;
   restoredTimeline?: ActionTimelineEntry[];
   restoredSpend?: RunSpend;
+  /**
+   * Task outcomes this same execution's own history already computed and
+   * durably checkpointed — not from a different run or a different cycle.
+   * A restart recognizing one of these tasks as already-settled from server
+   * state (`claimAlreadySettled`) reuses the exact remembered outcome
+   * instead of reconstructing a bare one, so the restart's report body
+   * matches the crashed attempt's byte-for-byte on the same idempotency key.
+   * A task with no entry here was never settled by this execution's own
+   * history (e.g. it settled in an unrelated earlier run), so the bare
+   * reconstruction is the correct, unchanged behaviour for it.
+   */
+  restoredTaskOutcomes?: TaskOutcome[];
+  /**
+   * Delegated EAS attestations this execution's own history already signed
+   * for a `completionId`, keyed by that id. A reward claim is deadline-bound,
+   * so signing fresh on every retry sends a different request body each time
+   * under the claim's own stable idempotency key — reusing the remembered
+   * signature is what keeps a retried claim a true replay instead of a
+   * conflicting reuse of that key. See `claimReward` in run.ts.
+   */
+  restoredClaimSignatures?: Record<string, ClaimAttestationSignature>;
+  restoredReportPayload?: CanonicalReportPayload;
+  /** Completion this execution already secured, so a restart reports it instead of re-deciding it. */
+  restoredCompletion?: EstablishedCompletion;
   maxStateChanges?: number;
+  /**
+   * The durable execution lease's own identity, when this run is driven by
+   * `AgentWorker` — the stable identity a report publication is keyed
+   * against, so a crash-then-retry of the same worker cycle republishes
+   * idempotently instead of minting a new report every attempt.
+   */
+  executionId?: string;
+  /**
+   * The execution's logical cycle counter (`worker.ts`'s `cycleSeq`, carried
+   * inside its checkpoint) — not the lease's raw SQL `stateVersion`, which
+   * bumps on every mid-run checkpoint, including a harmless, idempotent
+   * re-hydration of an already-confirmed candidate on resume, so two
+   * publishes of the very same logical cycle could legitimately observe
+   * different `stateVersion`s; and not `worker.ts`'s own retry-backoff
+   * `attempts` counter either, which deliberately does not advance across a
+   * `CYCLE_BOUND_REACHED` continuation, so two genuinely different reports
+   * (this cycle's and the next continuation's) would collide on it.
+   * `attemptVersion` advances only when `worker.ts`'s own terminal
+   * checkpoint lands with a report — every such checkpoint, continuations
+   * included — so a crash before that checkpoint leaves it unchanged for
+   * the restart to inherit and agree with the crashed attempt's publish,
+   * while a genuinely later cycle (crash-free or not) always gets a fresh
+   * value from the checkpoint the previous cycle already landed.
+   */
+  attemptVersion?: number;
   decisionAuthority?: "platform_chat" | "delegated_client";
+  /** The owner's answer to the decision that paused this run, consumed by this attempt. */
+  ownerResolution?: string;
   delegatedSelection?: {
     candidateId: string;
     candidateStateVersion: string;
@@ -55,18 +122,90 @@ export interface RunOptions {
   onProgress?(progress: {
     actionTimeline: ActionTimelineEntry[];
     spend: RunSpend;
+    /**
+     * Only set on the checkpoint taken immediately before `publishReport` —
+     * every other call site omits it, and the caller leaves its own
+     * remembered task outcomes unchanged when it is absent. That one
+     * checkpoint durably records the exact task outcomes this report is
+     * about to publish, closing the gap between "settlement happened" and
+     * "the checkpoint a restart would resume from reflects it" — the gap a
+     * crash right after a successful publish (but before the worker's own
+     * terminal checkpoint) would otherwise land in.
+     */
+    tasks?: TaskOutcome[];
+    /** Set alongside `tasks`, on that same pre-publish checkpoint only. */
+    claimSignatures?: Record<string, ClaimAttestationSignature>;
+    reportPayload?: CanonicalReportPayload;
+    completion?: EstablishedCompletion;
   }): Promise<void>;
+  onQuestStarted?(): Promise<void>;
+  onQuestStartRequested?(): Promise<void>;
   transactionLifecycle?(
     candidate: ActionCandidate,
     transactionIndex: number,
+    onEffectReserved: (effectId: string) => Promise<void>,
   ): TransactionLifecycle;
+  transactionRecovery?(
+    entry: ActionTimelineEntry,
+  ): Promise<TransactionRecovery | null>;
   session?: AgentSession;
 }
+
+export type TransactionRecovery =
+  | {
+      state: "reserved";
+      release(): Promise<void>;
+    }
+  | {
+      state: "released";
+    }
+  | {
+      state: "prepared" | "submitted" | "reconciled";
+      transactionHash: `0x${string}`;
+      signedTransaction?: `0x${string}`;
+      submitted(): Promise<void>;
+      reconciled(receipt: {
+        transactionHash: `0x${string}`;
+        status: "success" | "reverted";
+        gasCostRaw?: string;
+      }): Promise<void>;
+    };
 
 export interface RunReport extends RunFacts {
   narrative: Awaited<ReturnType<typeof narrateRun>>;
   succeeded: boolean;
   decisionFrameDraft?: DecisionFrameDraft;
+  /** Whether the gateway saved this report; absent when nothing was published. */
+  reportPublished?: boolean;
+}
+
+export interface EstablishedCompletion {
+  runId: string;
+  transactionHash: string | null;
+  completionBonusGranted: number;
+  completionBonusWithheld?: boolean;
+  rewardWallet: string | null;
+  runEndsAt: string | null;
+  questTitle: string | null;
+}
+
+export interface CanonicalReportPayload {
+  dailyQuestRunId: string | null;
+  succeeded: boolean;
+  questCompleted: boolean;
+  headline: string;
+  summary: string;
+  nextSteps: string[];
+  narrativeSource: "llm" | "deterministic";
+  tasks: TaskOutcome[];
+  actions: ActionTimelineEntry[];
+  executionState: "completed" | "decision_required" | "failed";
+  paidCalls: number;
+  discountedCalls: number;
+  blockingReason: string | null;
+  ownerQuestions: OwnerQuestion[];
+  spend: RunSpend;
+  completion: QuestCompletion | null;
 }
 
 export interface DecisionFrameDraft {
@@ -171,8 +310,27 @@ function decisionDraft(
         Date.parse(candidate.expiresAt) < Date.parse(defaultExpiry)
           ? candidate.expiresAt
           : defaultExpiry;
+      // Hashes the owner-approved consequence only (action, target, asset,
+      // max debit) — not the whole live candidate. Gas cost is a fresh
+      // on-chain estimate re-quoted at both decision-frame build time and
+      // execution time; hashing it here would fail this exact same
+      // candidate against itself on ordinary gas-price drift between the
+      // two observations, even though the policy's gas caps already
+      // re-validate the fresh figure at effect-reservation time.
       const fingerprint = `0x${createHash("sha256")
-        .update(canonicalize(candidate))
+        .update(
+          canonicalize({
+            actionId: actionIdSchema.parse(candidate.actionName),
+            actionVersion: candidate.actionVersion,
+            target: firstAddress(candidate.input)?.toLowerCase() ?? null,
+            asset: principal?.asset ?? "ETH",
+            tokenAddress:
+              (
+                principal?.tokenAddress as string | null | undefined
+              )?.toLowerCase() ?? null,
+            maxDebitRaw: principal?.raw ?? "0",
+          }),
+        )
         .digest("hex")}` as `0x${string}`;
       return {
         candidateId: candidate.candidateId as `cand_${string}`,
@@ -194,11 +352,14 @@ function decisionDraft(
         expiresAt,
         description: candidate.explanation,
         purpose:
-          candidate.purpose.kind === "quest_task"
-            ? { kind: "quest_task" as const, taskId: candidate.purpose.taskId }
+          questPurpose(candidate.purpose).kind === "quest_task"
+            ? {
+                kind: "quest_task" as const,
+                taskId: questTaskId(candidate.purpose),
+              }
             : {
                 kind: "prerequisite" as const,
-                forTaskId: candidate.purpose.forTaskId,
+                forTaskId: questTaskId(candidate.purpose),
               },
         blockers: candidate.analysis.blockers.length
           ? candidate.analysis.blockers
@@ -208,13 +369,55 @@ function decisionDraft(
   };
 }
 
+/** Unfinished-run outcomes the owner settles with Retry or Cancel instead of a silent retry loop. */
+const UNFINISHED_DECISION_CODES = new Set([
+  "VENDOR_PAUSED",
+  "VENDOR_SALE_LIMIT_REACHED",
+  "PLANNER_STEP_LIMIT",
+  "RUN_INCOMPLETE",
+]);
+
+const PLANNER_STOP_MESSAGES: Record<string, string> = {
+  PLANNER_MODEL_NOT_FOUND:
+    "The agent's planning model is no longer available, so the run could not continue.",
+};
+
+function unfinishedRunMessage(
+  code: string,
+  titles: string[],
+  keptWork: boolean,
+  detail?: string,
+): string {
+  const list =
+    titles.length > 0
+      ? titles.map((title) => `“${title}”`).join(", ")
+      : "the remaining tasks";
+  const why =
+    code === "VENDOR_PAUSED"
+      ? `The vendor is paused right now, so I couldn't finish ${list}.`
+      : code === "VENDOR_SALE_LIMIT_REACHED"
+        ? `${detail ?? "The vendor's daily limit on selling DG is reached."} I couldn't finish ${list} yet.`
+        : code === "PLANNER_STEP_LIMIT"
+          ? `I ran out of planning steps before finishing ${list}.`
+          : code === ATTESTATION_SIGNATURE_INVALID
+            ? `EAS rejected the reward signature for ${list} after I tried refreshing it.`
+            : `I stopped before finishing ${list}.`;
+  return keptWork
+    ? `${why} Your completed tasks and their rewards are kept.`
+    : why;
+}
+
 const questListSchema = z
   .object({
     runs: z.array(
       z
         .object({
           id: z.union([z.string(), z.number()]),
-          ends_at: z.string().datetime().nullable().optional(),
+          // Postgres/PostgREST serializes timestamptz with a numeric offset
+          // (e.g. "+00:00"), not the "Z" suffix z.string().datetime()
+          // requires by default — without `offset: true` this always
+          // rejected the real gateway response.
+          ends_at: z.string().datetime({ offset: true }).nullable().optional(),
           eligibility: z
             .object({ eligible: z.boolean().optional() })
             .passthrough()
@@ -266,9 +469,13 @@ export async function runDailyQuest(
   config: RunnerConfig,
   options: RunOptions = {},
 ): Promise<RunReport> {
-  const restoredApiSpendRaw = BigInt(
-    options.restoredSpend?.apiSpent.raw ?? "0",
-  );
+  // A payment that may have settled stays held against the cap until evidence resolves it.
+  const restoredApiSpendRaw =
+    BigInt(options.restoredSpend?.apiSpent.raw ?? "0") +
+    (options.restoredSpend?.unresolvedPayments ?? []).reduce(
+      (sum, payment) => sum + BigInt(payment.amountRaw),
+      0n,
+    );
   const configuredApiCap = config.maxX402PerRunRaw
     ? BigInt(config.maxX402PerRunRaw)
     : null;
@@ -285,7 +492,32 @@ export async function runDailyQuest(
           }
         : {}),
     });
+  session.restoreUnresolvedPayments(
+    options.restoredSpend?.unresolvedPayments ?? [],
+  );
   const tasks: TaskOutcome[] = [];
+  const restoredTaskOutcomeById = new Map(
+    (options.restoredTaskOutcomes ?? []).map((outcome) => [
+      outcome.taskId,
+      outcome,
+    ]),
+  );
+  // Mutated in place as claims sign (or reuse) an attestation, so the
+  // pre-publish checkpoint in `finish()` always reflects every signature this
+  // attempt has used so far — including ones it merely reused from an
+  // earlier attempt's own checkpoint, which is why this starts seeded from
+  // `restoredClaimSignatures` rather than empty.
+  const claimSignatures: Record<string, ClaimAttestationSignature> = {
+    ...options.restoredClaimSignatures,
+  };
+  const ownerRetryCycle =
+    options.ownerResolution === "retry"
+      ? (options.attemptVersion ?? 0)
+      : undefined;
+  const rememberClaimSignature = (completionId: string, claim: ClaimResult) => {
+    if (claim.usedSignature)
+      claimSignatures[completionId] = claim.usedSignature;
+  };
   let paidCalls = options.restoredSpend?.paidCalls ?? 0;
   let apiSpentRaw = BigInt(options.restoredSpend?.apiSpent.raw ?? "0");
   let discountedCalls = options.restoredSpend?.discountedCalls ?? 0;
@@ -301,6 +533,7 @@ export async function runDailyQuest(
   let runEndsAt: string | null = null;
   let ownerQuestions: OwnerQuestion[] = [];
   let decisionFrameDraft: DecisionFrameDraft | undefined;
+  let activeDelegatedSelection = options.delegatedSelection;
   const timeline: ActionTimelineEntry[] = [...(options.restoredTimeline ?? [])];
   let startingSpendable: AssetAmount[] =
     options.restoredSpend?.startingSpendable ?? [];
@@ -371,6 +604,9 @@ export async function runDailyQuest(
       fundingSwaps,
       paidCalls,
       discountedCalls,
+      ...(session.unresolvedPayments().length
+        ? { unresolvedPayments: session.unresolvedPayments() }
+        : {}),
       guards: {
         maxFundingSwaps,
         fundingSwapsRemaining:
@@ -381,6 +617,22 @@ export async function runDailyQuest(
         stepsRemaining: Math.max(0, MAX_STEPS - candidateIds.size),
       },
     };
+  };
+
+  const checkpointClaimSignature = async (
+    completionId: string,
+    signature: ClaimAttestationSignature,
+  ) => {
+    const prospectiveClaimSignatures = {
+      ...claimSignatures,
+      [completionId]: signature,
+    };
+    await options.onProgress?.({
+      actionTimeline: [...timeline],
+      spend: currentSpend(),
+      claimSignatures: prospectiveClaimSignatures,
+    });
+    claimSignatures[completionId] = signature;
   };
 
   const knownTokens = (): KnownToken[] =>
@@ -405,7 +657,13 @@ export async function runDailyQuest(
           entry.received === undefined &&
           !entry.actionName.startsWith("approval:") &&
           tokens.length > 0;
-        if (!entry.txHash || (entry.gasCostRaw && !wantsReceived)) return;
+        const needsTerminalStatus = entry.status === "submitted";
+        if (
+          !entry.txHash ||
+          (entry.gasCostRaw && !wantsReceived && !needsTerminalStatus)
+        ) {
+          return;
+        }
         try {
           const receipt = await wallet.publicClient.getTransactionReceipt({
             hash: entry.txHash as `0x${string}`,
@@ -415,9 +673,14 @@ export async function runDailyQuest(
             typeof receipt.gasUsed === "bigint" &&
             typeof receipt.effectiveGasPrice === "bigint"
           ) {
-            entry.gasCostRaw = (
-              receipt.gasUsed * receipt.effectiveGasPrice
-            ).toString();
+            entry.gasCostRaw = receiptGasCost(receipt).toString();
+          }
+          if (entry.status === "submitted") {
+            entry.status =
+              receipt.status === "success" ? "confirmed" : "reverted";
+            if (receipt.status !== "success") {
+              entry.detail = "The submitted transaction reverted on-chain.";
+            }
           }
           if (wantsReceived && Array.isArray(receipt.logs)) {
             entry.received = receivedFromLogs(
@@ -425,6 +688,10 @@ export async function runDailyQuest(
               wallet.address,
               tokens,
               entry.principal?.asset,
+              {
+                wrappedToken: UNISWAP_ADDRESSES.weth,
+                unwrapper: UNISWAP_ADDRESSES.universalRouter,
+              },
             );
           }
         } catch {
@@ -436,6 +703,7 @@ export async function runDailyQuest(
 
   const finish = async (): Promise<RunReport> => {
     await hydrateReceipts();
+    const finalSpend = currentSpend();
     const facts: RunFacts = {
       runId,
       questTitle,
@@ -453,14 +721,27 @@ export async function runDailyQuest(
       historyNote,
       ownerQuestions: ownerQuestions.length ? ownerQuestions : undefined,
       actionTimeline: timeline.length ? timeline : undefined,
-      spend: currentSpend(),
+      spend: finalSpend,
     };
-    const narrative = await narrateRun(config, facts);
+    // A bounded cycle is not an outcome: its run continues, so it is neither narrated nor published as one.
+    const continuing =
+      blockingCode === "CYCLE_BOUND_REACHED" && Boolean(options.executionId);
+    const narrative = continuing
+      ? deterministicNarrative(facts)
+      : options.restoredReportPayload
+        ? {
+            headline: options.restoredReportPayload.headline,
+            summary: options.restoredReportPayload.summary,
+            nextSteps: options.restoredReportPayload.nextSteps,
+            source: options.restoredReportPayload.narrativeSource,
+          }
+        : await narrateRun(config, facts);
     // A run that skipped everything did nothing; reporting it as a success is
     // how an owner stops reading the reports that matter.
     // 'reward_pending' is deliberately not a success: the work landed but the
     // owner has not been paid, and that needs someone to act.
     const succeeded =
+      questCompleted &&
       tasks.length > 0 &&
       tasks.every(
         (t) => t.status !== "failed" && t.status !== "reward_pending",
@@ -474,13 +755,86 @@ export async function runDailyQuest(
       succeeded,
       ...(decisionFrameDraft ? { decisionFrameDraft } : {}),
     };
-    if (!options.dryRun) await publishReport(session, report);
+    const reportPayload =
+      options.restoredReportPayload ?? canonicalReportPayload(report);
+    if (continuing && !options.dryRun) {
+      await options.onProgress?.({
+        actionTimeline: [...timeline],
+        spend: finalSpend,
+        tasks: [...tasks],
+        claimSignatures: { ...claimSignatures },
+      });
+    } else if (!options.dryRun) {
+      // Durably record the exact tasks/timeline/spend/claim-signatures this
+      // report is about to publish, before publishing it. A crash between a
+      // successful publish and the worker's own terminal checkpoint (the
+      // boundary this closes) would otherwise leave a restart's
+      // restoredSpend/restoredTaskOutcomes/restoredClaimSignatures seeded
+      // from an earlier, incomplete mid-run checkpoint — producing a report
+      // body (and, upstream of it, a re-signed claim body) that drifts from
+      // what was already durably published/submitted under the same
+      // idempotency key.
+      await options.onProgress?.({
+        actionTimeline: [...timeline],
+        spend: finalSpend,
+        tasks: [...tasks],
+        claimSignatures: { ...claimSignatures },
+        reportPayload,
+      });
+      report.reportPublished = await publishReport(session, reportPayload, {
+        executionId: options.executionId,
+        attemptVersion: options.attemptVersion,
+      });
+    }
     return report;
   };
+
+  // A quest this execution already completed is reported as completed, never re-decided against the clock.
+  const establishedReport = completedReportPayload(
+    options.restoredReportPayload,
+    options.runId,
+  );
+  if (establishedReport) {
+    const report = reportFromCanonicalPayload(establishedReport, wallet);
+    if (!options.dryRun) {
+      report.reportPublished = await publishReport(session, establishedReport, {
+        executionId: options.executionId,
+        attemptVersion: options.attemptVersion,
+      });
+    }
+    return report;
+  }
+  const established =
+    options.runId && options.restoredCompletion?.runId === options.runId
+      ? options.restoredCompletion
+      : null;
+  if (established) {
+    runId = established.runId;
+    runEndsAt = established.runEndsAt;
+    questTitle = established.questTitle;
+    questCompleted = true;
+    keyTxHash = established.transactionHash;
+    completion = {
+      bonusAmount: established.completionBonusGranted,
+      rewardWallet: established.rewardWallet,
+      ...(established.completionBonusWithheld
+        ? { bonusWithheld: true as const }
+        : {}),
+    };
+    tasks.push(...restoredTaskOutcomeById.values());
+    return finish();
+  }
 
   const list = await track(
     await session.call<{ runs: Array<Record<string, unknown>> }>(
       "/api/agent/v1/quests",
+      // Without a stable key, every internal retry/continuation cycle of the
+      // same targeted run re-pays x402 for an identical list read, shifting
+      // wallet balances (and therefore the candidate stateVersion) out from
+      // under an already-issued delegated-selection decision every time.
+      options.runId
+        ? { idempotencyKey: `list:${options.runId}:${wallet.address}` }
+        : {},
     ),
   );
   if (!list.ok) {
@@ -498,13 +852,80 @@ export async function runDailyQuest(
   }
   const runs = parsedList.data.runs;
 
+  // A run that can no longer be worked takes no new action; what earlier
+  // attempts recorded is reported as it stands, never as if nothing happened.
+  const reportClosedRun = async (
+    code: "RUN_CLOSED" | "RUN_NOT_FOUND",
+    runTasks: QuestTask[] = [],
+  ) => {
+    await hydrateReceipts();
+    const recorded = [...restoredTaskOutcomeById.values()];
+    const listed = new Set(runTasks.map((task) => task.id));
+    tasks.push(
+      ...runTasks.map((task): TaskOutcome => {
+        const base = {
+          taskId: task.id,
+          title: String(task.title ?? task.task_type ?? task.id),
+          taskType: String(task.task_type ?? "unknown"),
+        };
+        const restored = restoredTaskOutcomeById.get(task.id);
+        // A "not reached" placeholder is no record of the task, so a later attempt's evidence replaces it.
+        if (restored && restored.code !== "NOT_ATTEMPTED") return restored;
+        const attempt = [...timeline]
+          .reverse()
+          .find(
+            (entry) =>
+              entry.purpose === "quest_task" &&
+              entry.taskId === task.id &&
+              !entry.actionName.startsWith("approval:"),
+          );
+        // A transaction for the task is evidence of an attempt, never of a credit.
+        return attempt
+          ? {
+              ...base,
+              status: "failed",
+              code: "RUN_CLOSED",
+              ...(attempt.txHash ? { txHash: attempt.txHash } : {}),
+              detail: closedAttemptDetail(attempt),
+            }
+          : {
+              ...base,
+              status: "skipped",
+              code: "RUN_CLOSED",
+              detail: "Not attempted before the run closed.",
+            };
+      }),
+      ...recorded.filter((outcome) => !listed.has(outcome.taskId)),
+    );
+    const earlierActivity =
+      recorded.length > 0 ||
+      (options.restoredTimeline?.length ?? 0) > 0 ||
+      (options.restoredSpend?.paidCalls ?? 0) +
+        (options.restoredSpend?.discountedCalls ?? 0) >
+        0;
+    const unpaid = recorded
+      .filter((outcome) => outcome.status === "reward_pending")
+      .map((outcome) => outcome.title);
+    const closed =
+      code === "RUN_CLOSED"
+        ? "This Daily Quest run has closed"
+        : "This Daily Quest run is no longer open for you today";
+    blockingCode = code;
+    blockingReason = earlierActivity
+      ? `${closed}, so I didn't send anything new in this attempt. The work recorded earlier in this run is unchanged.${
+          unpaid.length
+            ? ` The reward for ${unpaid.join(", ")} was never confirmed as paid.`
+            : ""
+        }`
+      : `${closed}, so I didn't start it or send anything.`;
+  };
+
   // An explicit run fails closed. Falling back to whatever else is eligible
   // would spend gas on a quest the caller did not ask for.
   if (options.runId) {
     const requested = runs.find((r) => r.id === options.runId);
     if (!requested) {
-      blockingCode = "RUN_NOT_FOUND";
-      blockingReason = `Run ${options.runId} was requested but is not open for this owner today.`;
+      await reportClosedRun("RUN_NOT_FOUND");
       return finish();
     }
   }
@@ -530,6 +951,22 @@ export async function runDailyQuest(
     null;
 
   const questTasks = target.daily_quest_run_tasks as QuestTask[];
+  if (config.walletProvider === "local") {
+    await assertAgentNetwork(
+      wallet,
+      config,
+      questTasks.every(
+        (task) =>
+          task.task_type === "uniswap_swap" &&
+          task.task_config?.pair === "ETH_USDC",
+      ),
+    );
+  }
+  // The targeted list read replays its first response, so its end time, not its presence, shows a closed run.
+  if (runEndsAt && Date.parse(runEndsAt) <= Date.now()) {
+    await reportClosedRun("RUN_CLOSED", questTasks);
+    return finish();
+  }
   if (questTasks.length === 0) {
     blockingReason = "This run has no tasks configured.";
     return finish();
@@ -551,6 +988,28 @@ export async function runDailyQuest(
       "No task in this run can be performed by this agent, so the run was not started.";
     return finish();
   }
+
+  const askToRetryUnfinished = (
+    code: string,
+    titles: string[],
+    blockedTaskId: string | null,
+    detail?: string,
+    facts?: OwnerQuestionFacts,
+  ) => {
+    const message = unfinishedRunMessage(
+      code,
+      titles,
+      tasks.some((task) => task.status === "claimed"),
+      detail,
+    );
+    blockingCode = code;
+    blockingReason = `${message} The quest was not finalized and no completion key was granted.`;
+    ownerQuestions.push({
+      question: message,
+      blockedTaskId,
+      ...(facts ? { facts } : {}),
+    });
+  };
 
   const preflightRemaining = async (
     settledTaskIds: Set<string>,
@@ -605,11 +1064,47 @@ export async function runDailyQuest(
         .map((deficit) => `${deficit.asset} ${deficit.formatted}`)
         .join(", ");
       blockingCode = blocker.code;
+      const fundingFacts: OwnerQuestionFacts = {
+        ...(deficits ? { shortfall: deficits } : {}),
+        walletBalances: balances,
+        fundAddress: wallet.address,
+      };
+      // Also raised when a quote or vendor read failed, so it must not claim the wallet is short.
+      if (blocker.code === "OWNER_PREREQUISITE_UNAVAILABLE") {
+        const shortfall = deficits ? ` Shortfall: ${deficits}.` : "";
+        blockingReason = `${blocker.message}${deficits ? ` Exact shortfall: ${deficits}.` : ""} Current wallet balances: ${balances}. A temporary pricing problem can also cause this. Fund ${wallet.address} if the wallet is short, then retry.`;
+        ownerQuestions.push({
+          question: `I couldn't safely prepare what this quest needs.${shortfall} Current wallet balances: ${balances}. Fund ${wallet.address} if the wallet is short. A temporary pricing problem can also cause this, so a retry may work without funding.`,
+          blockedTaskId: blocker.taskId,
+          facts: {
+            ...fundingFacts,
+            otherPossibleCause:
+              "A price or vendor read failed, so a retry may work without funding.",
+          },
+        });
+        return false;
+      }
       blockingReason = `${blocker.message}${deficits ? ` Exact shortfall: ${deficits}.` : ""} Current wallet balances: ${balances}. Fund ${wallet.address}, then explicitly retry.`;
       ownerQuestions.push({
         question: `Fund ${wallet.address}, then tell me to retry this quest.`,
         blockedTaskId: blocker.taskId,
+        facts: fundingFacts,
       });
+      return false;
+    }
+    const timeBlockers = preflight.timeBlockers ?? [];
+    const waiting = new Set(timeBlockers.map((blocker) => blocker.taskId));
+    if (
+      preflightTasks.length > 0 &&
+      preflightTasks.every((task) => waiting.has(task.id))
+    ) {
+      askToRetryUnfinished(
+        timeBlockers[0]!.code,
+        preflightTasks.map((task) => task.title),
+        timeBlockers[0]!.taskId,
+        timeBlockers[0]!.message,
+        timeBlockers[0]!.facts,
+      );
       return false;
     }
 
@@ -646,77 +1141,238 @@ export async function runDailyQuest(
   // rather than the record the reward is paid from. Without it, a restart or a
   // retry re-sends an action that already landed and spends the owner's funds
   // twice.
-  const settledTaskIds = new Set<string>();
-  const unclaimedRewards = new Map<string, string>();
-
-  const settled = await track(
-    await session.call<{ completions?: RunCompletion[] }>(
-      `/api/agent/v1/quests/${runId}`,
-    ),
-  );
-  // Fails closed: acting without knowing what already landed is the one
-  // mistake that costs real money, and a retry of this read is free of it.
-  if (!settled.ok) {
-    blockingCode = settled.code ?? "RECONCILE_FAILED";
-    blockingReason = `Could not read what this run has already settled, so nothing was re-sent: ${settled.message ?? settled.code}`;
-    return finish();
-  }
-
-  const parsedSettled = runDetailSchema.safeParse(settled.data);
-  if (!parsedSettled.success) {
-    blockingCode = "INVALID_GATEWAY_RESPONSE";
-    blockingReason =
-      "The run detail response was malformed, so nothing was re-sent.";
-    return finish();
-  }
-  for (const completion of parsedSettled.data.completions as RunCompletion[]) {
-    if (completion.submission_status !== "completed") continue;
-    const taskId = completion.daily_quest_run_task_id;
-    if (!taskId) continue;
-    settledTaskIds.add(taskId);
-    if (!completion.reward_claimed && completion.id) {
-      unclaimedRewards.set(taskId, completion.id);
-    }
-  }
-
   const taskById = new Map(questTasks.map((task) => [task.id, task]));
-  for (const taskId of settledTaskIds) {
-    const task = taskById.get(taskId);
-    if (!task) continue;
+
+  // A stable idempotency key on this paid read is what keeps an
+  // already-issued delegated-selection decision valid across this run's own
+  // internal retries: replaying it for free is what stops the run's own
+  // metering costs from shifting wallet balances (and therefore the
+  // candidate stateVersion) out from under that decision. `strict` controls
+  // whether a failure here blocks the run (the mandatory first read) or is
+  // absorbed silently (the optional post-staleness reconciliation below).
+  const resolveServerSettlement = async (
+    idempotencyKey: string,
+    strict: boolean,
+  ): Promise<{
+    settledTaskIds: Set<string>;
+    unclaimedRewards: Map<string, string>;
+  } | null> => {
+    const settled = await track(
+      await session.call<{ completions?: RunCompletion[] }>(
+        `/api/agent/v1/quests/${runId}`,
+        { idempotencyKey },
+      ),
+    );
+    if (!settled.ok) {
+      if (strict) {
+        blockingCode = settled.code ?? "RECONCILE_FAILED";
+        blockingReason = `Could not read what this run has already settled, so nothing was re-sent: ${settled.message ?? settled.code}`;
+      }
+      return null;
+    }
+    const parsedSettled = runDetailSchema.safeParse(settled.data);
+    if (!parsedSettled.success) {
+      if (strict) {
+        blockingCode = "INVALID_GATEWAY_RESPONSE";
+        blockingReason =
+          "The run detail response was malformed, so nothing was re-sent.";
+      }
+      return null;
+    }
+    const settledTaskIds = new Set<string>();
+    const unclaimedRewards = new Map<string, string>();
+    for (const completion of parsedSettled.data
+      .completions as RunCompletion[]) {
+      if (completion.submission_status !== "completed") continue;
+      const taskId = completion.daily_quest_run_task_id;
+      if (!taskId) continue;
+      settledTaskIds.add(taskId);
+      if (!completion.reward_claimed && completion.id) {
+        unclaimedRewards.set(taskId, completion.id);
+      }
+    }
+    return { settledTaskIds, unclaimedRewards };
+  };
+
+  // Verified earlier but never paid. Claiming is idempotent and needs no
+  // transaction, so the reward is recovered without redoing the work.
+  const claimAlreadySettled = async (
+    taskId: string,
+    completionId: string | undefined,
+  ): Promise<TaskOutcome> => {
+    const task = taskById.get(taskId)!;
     const base = {
       taskId,
       title: String(task.title ?? task.task_type ?? taskId),
       taskType: String(task.task_type ?? "unknown"),
     };
-    const completionId = unclaimedRewards.get(taskId);
     if (!completionId) {
-      tasks.push({ ...base, status: "claimed" });
-      continue;
+      // This execution's own earlier attempt already settled and claimed
+      // this task and durably checkpointed the full outcome it reported —
+      // reuse it verbatim rather than a bare reconstruction, so a restart's
+      // report body matches that attempt's byte-for-byte. A task with no
+      // remembered entry here settled outside this execution's own history
+      // (an unrelated earlier run), where the bare status is already correct.
+      const remembered = restoredTaskOutcomeById.get(taskId);
+      return remembered ?? { ...base, status: "claimed" };
     }
-    // Verified earlier but never paid. Claiming is idempotent and needs no
-    // transaction, so the reward is recovered without redoing the work.
     const recovered = await claimReward(
       session,
       wallet,
       config,
       completionId,
       track,
+      claimSignatures[completionId],
+      checkpointClaimSignature,
+      ownerRetryCycle,
     );
-    tasks.push(
-      recovered.ok
-        ? {
-            ...base,
-            status: "claimed",
-            rewardAmount: recovered.rewardAmount,
-            ...attestationOf(recovered),
-          }
-        : {
-            ...base,
-            status: "reward_pending",
-            code: recovered.code,
-            detail: `Verified on an earlier attempt, but the reward claim failed and can be retried: ${recovered.detail ?? "unknown error"}`,
-          },
+    rememberClaimSignature(completionId, recovered);
+    return recovered.ok
+      ? {
+          ...base,
+          status: "claimed",
+          rewardAmount: recovered.rewardAmount,
+          ...attestationOf(recovered),
+        }
+      : {
+          ...base,
+          status: "reward_pending",
+          code: recovered.code,
+          detail: `Verified on an earlier attempt, but the reward claim failed and can be retried: ${recovered.detail ?? "unknown error"}`,
+        };
+  };
+
+  // Fails closed: acting without knowing what already landed is the one
+  // mistake that costs real money, and a retry of this read is free of it.
+  const initialSettlement = await resolveServerSettlement(
+    `detail:${runId}:${wallet.address}`,
+    true,
+  );
+  if (!initialSettlement) return finish();
+  const { settledTaskIds, unclaimedRewards } = initialSettlement;
+  for (const taskId of settledTaskIds) {
+    if (!taskById.has(taskId)) continue;
+    tasks.push(await claimAlreadySettled(taskId, unclaimedRewards.get(taskId)));
+  }
+
+  // A restart's own checkpoint can know a task durably settled before the
+  // stably-cached read above catches up: `detail:${runId}:${wallet.address}`
+  // is deliberately reused across this run's own internal retries (see its
+  // own comment) so an already-issued delegated-selection decision stays
+  // valid, but that means it can still be serving the snapshot from BEFORE
+  // this execution's crashed attempt broadcast anything — while
+  // `restoredTaskOutcomeById` is that same attempt's own durably
+  // checkpointed knowledge, strictly newer. Folding it in here, before
+  // `executable` is computed below, is what keeps an already-resolved task
+  // out of the delegated planner's candidates entirely — leaving it in
+  // would find the candidate's balance-hash stale (the crashed attempt's
+  // own broadcast moved it) and pay for an extra, non-cacheable
+  // reconciliation read purely to relearn what this process already knows,
+  // which also makes a restart's report diverge from the crashed attempt's
+  // under the same idempotency key. Only "completed"/"claimed" are eligible:
+  // nothing further can or should happen for them. "reward_pending" is
+  // deliberately excluded even though it is durable and already-real — it is
+  // the one status whose whole meaning is "retry this claim" (see
+  // claimReward's restoredSignature branch and OWNER_REWARD_DECISION_REQUIRED
+  // below), and claimAlreadySettled(taskId, undefined) never calls
+  // claimReward — it only replays the remembered outcome verbatim. Folding a
+  // reward_pending task in here would keep it out of `executable` forever,
+  // permanently freezing a failed claim even after the owner explicitly asks
+  // to retry it. Like "skipped"/"failed", it must still go through a genuine
+  // retry, not be replayed forever.
+  for (const [taskId, outcome] of restoredTaskOutcomeById) {
+    if (settledTaskIds.has(taskId)) continue;
+    if (!taskById.has(taskId)) continue;
+    if (outcome.status !== "completed" && outcome.status !== "claimed") {
+      continue;
+    }
+    settledTaskIds.add(taskId);
+    tasks.push(await claimAlreadySettled(taskId, undefined));
+  }
+
+  const releasedReservedEffects = new Set<ActionTimelineEntry>();
+  for (const entry of timeline) {
+    if (entry.status !== "broadcasting") continue;
+    const recovered = await options.transactionRecovery?.(entry);
+    if (!recovered) continue;
+    if (recovered.state === "reserved") {
+      await recovered.release();
+      releasedReservedEffects.add(entry);
+      continue;
+    }
+    if (recovered.state === "released") {
+      releasedReservedEffects.add(entry);
+      continue;
+    }
+    if (recovered.state === "prepared") {
+      if (!recovered.signedTransaction) {
+        throw new Error("RECOVERABLE_PREPARED_TRANSACTION_MISSING_BYTES");
+      }
+      if (
+        ethers.keccak256(recovered.signedTransaction).toLowerCase() !==
+        recovered.transactionHash.toLowerCase()
+      ) {
+        throw new Error("RECOVERED_SIGNED_TRANSACTION_HASH_MISMATCH");
+      }
+      let broadcastHash: `0x${string}` | undefined;
+      try {
+        broadcastHash = await wallet.publicClient.sendRawTransaction({
+          serializedTransaction: recovered.signedTransaction,
+        });
+      } catch (error) {
+        try {
+          await wallet.publicClient.getTransaction({
+            hash: recovered.transactionHash,
+          });
+        } catch {
+          throw error;
+        }
+      }
+      if (
+        broadcastHash &&
+        broadcastHash.toLowerCase() !== recovered.transactionHash.toLowerCase()
+      ) {
+        throw new Error("RECOVERED_TRANSACTION_HASH_MISMATCH");
+      }
+      await recovered.submitted();
+    }
+    entry.status = "submitted";
+    entry.txHash = recovered.transactionHash;
+    await options.onProgress?.({
+      actionTimeline: [...timeline],
+      spend: currentSpend(),
+    });
+  }
+
+  if (releasedReservedEffects.size) {
+    activeDelegatedSelection = undefined;
+    timeline.splice(
+      0,
+      timeline.length,
+      ...timeline.filter((entry) => !releasedReservedEffects.has(entry)),
     );
+    await options.onProgress?.({
+      actionTimeline: [...timeline],
+      spend: currentSpend(),
+    });
+  }
+
+  // Retry answers "Retry only if the prepared transaction was not broadcast", so the owner has ruled those entries out.
+  if (options.ownerResolution === "retry") {
+    const ruledOut = timeline.filter(
+      (entry) => entry.status === "broadcasting" && !entry.txHash,
+    );
+    if (ruledOut.length) {
+      timeline.splice(
+        0,
+        timeline.length,
+        ...timeline.filter((entry) => !ruledOut.includes(entry)),
+      );
+      await options.onProgress?.({
+        actionTimeline: [...timeline],
+        spend: currentSpend(),
+      });
+    }
   }
 
   const uncertainBroadcast = timeline.find(
@@ -764,14 +1420,61 @@ export async function runDailyQuest(
       return finish();
     }
 
-    if (receipt.status !== "success") {
-      entry.status = "reverted";
-      entry.detail = "The submitted transaction reverted on-chain.";
+    const effect = await options.transactionRecovery?.(entry);
+    const gasCostRaw =
+      typeof receipt.gasUsed === "bigint" &&
+      typeof receipt.effectiveGasPrice === "bigint"
+        ? receiptGasCost(receipt).toString()
+        : undefined;
+    if (options.transactionRecovery && !effect) {
+      blockingCode = "OWNER_TRANSACTION_RECONCILIATION_REQUIRED";
+      blockingReason = `Transaction ${entry.txHash} has no unique durable effect reservation.`;
       await options.onProgress?.({
         actionTimeline: [...timeline],
         spend: currentSpend(),
       });
-      continue;
+      return finish();
+    }
+    if (effect?.state === "reserved" || effect?.state === "released") {
+      blockingCode = "OWNER_TRANSACTION_RECONCILIATION_REQUIRED";
+      blockingReason = `Transaction ${entry.txHash} has an inconsistent durable effect reservation.`;
+      await options.onProgress?.({
+        actionTimeline: [...timeline],
+        spend: currentSpend(),
+      });
+      return finish();
+    }
+    if (effect) {
+      await effect.reconciled({
+        transactionHash: entry.txHash as `0x${string}`,
+        status: receipt.status,
+        gasCostRaw,
+      });
+    }
+    if (gasCostRaw) entry.gasCostRaw = gasCostRaw;
+
+    if (receipt.status !== "success") {
+      entry.status = "reverted";
+      entry.detail = "The submitted transaction reverted on-chain.";
+      const task = taskById.get(entry.taskId);
+      if (entry.purpose === "quest_task" && task) {
+        tasks.push({
+          taskId: task.id,
+          title: String(task.title ?? task.task_type ?? task.id),
+          taskType: String(task.task_type ?? "unknown"),
+          status: "failed",
+          code: "TRANSACTION_REVERTED",
+          detail: entry.detail,
+          txHash: entry.txHash,
+        });
+      }
+      blockingCode = "TRANSACTION_REVERTED";
+      blockingReason = `Transaction ${entry.txHash} reverted on-chain; the worker will not replace it automatically.`;
+      await options.onProgress?.({
+        actionTimeline: [...timeline],
+        spend: currentSpend(),
+      });
+      return finish();
     }
 
     entry.status = "confirmed";
@@ -795,6 +1498,9 @@ export async function runDailyQuest(
       session,
       runId,
       track,
+      claimSignatures,
+      checkpointClaimSignature,
+      ownerRetryCycle,
     });
     tasks.push(taskOutcome);
     if (taskOutcome.status === "failed") {
@@ -808,6 +1514,7 @@ export async function runDailyQuest(
 
   if (!(await preflightRemaining(settledTaskIds))) return finish();
 
+  await options.onQuestStartRequested?.();
   const start = await track(
     await session.call(`/api/agent/v1/quests/${runId}/start`, {
       method: "POST",
@@ -820,7 +1527,10 @@ export async function runDailyQuest(
   // not on. A restart of this same run does not raise it.
   if (!start.ok) {
     blockingCode = start.code;
-    blockingReason = `Could not start the run: ${start.message ?? start.code}`;
+    blockingReason =
+      start.code === "ELIGIBILITY_UNAVAILABLE" && start.message
+        ? start.message
+        : `Could not start the run: ${start.message ?? start.code}`;
     tasks.push({
       taskId: "start",
       title: "Start the quest",
@@ -831,13 +1541,12 @@ export async function runDailyQuest(
     });
     return finish();
   }
+  await options.onQuestStarted?.();
 
-  // Read once, after the run is entered: it costs a paid query, and it is
-  // context for the report rather than an input to any decision.
   let historyContext: Awaited<ReturnType<typeof fetchAgentHistory>> | undefined;
   if (options.decisionAuthority !== "delegated_client") {
     try {
-      historyContext = await fetchAgentHistory(wallet, config, track);
+      historyContext = await fetchAgentHistory(wallet, config);
       historyNote = summarizeHistory(historyContext) ?? undefined;
     } catch {
       // Memory is a nicety; a run must never fail for want of it.
@@ -872,7 +1581,7 @@ export async function runDailyQuest(
 
   if (
     options.decisionAuthority === "delegated_client" &&
-    !options.delegatedSelection &&
+    !activeDelegatedSelection &&
     executable.length > 0
   ) {
     const observation = await observe();
@@ -904,45 +1613,53 @@ export async function runDailyQuest(
           historyContext,
           observe,
           ...(options.decisionAuthority === "delegated_client" &&
-          options.delegatedSelection
+          activeDelegatedSelection
             ? {
                 delegatedSelection: {
-                  candidateId: options.delegatedSelection.candidateId,
+                  candidateId: activeDelegatedSelection.candidateId,
                   expectedStateVersion:
-                    options.delegatedSelection.candidateStateVersion,
-                  fingerprint: options.delegatedSelection.fingerprint,
+                    activeDelegatedSelection.candidateStateVersion,
+                  fingerprint: activeDelegatedSelection.fingerprint,
                 },
               }
             : {}),
           executeCandidate: async (candidate, expectedStateVersion) => {
             let transactionIndex = 0;
-            const transactionLifecycles = new Map<
-              `0x${string}`,
-              TransactionLifecycle
-            >();
-            const scopedWallet: AgentWallet = options.transactionLifecycle
-              ? {
-                  ...wallet,
-                  async sendTransaction(tx) {
-                    const lifecycle = options.transactionLifecycle!(
-                      candidate,
-                      transactionIndex++,
-                    );
-                    const hash = await wallet.sendTransaction(tx, lifecycle);
-                    transactionLifecycles.set(hash, lifecycle);
-                    return hash;
-                  },
-                  async waitForReceipt(hash) {
-                    const receipt = await wallet.waitForReceipt(hash);
-                    await transactionLifecycles.get(hash)?.reconciled?.({
-                      transactionHash: hash,
-                      status: receipt.status,
-                      gasCostRaw: receipt.gasCostRaw,
+            let pendingApprovalTimelineIndex: number | null = null;
+            // Set when the candidate's own prepared transaction provably never reached the network.
+            let preparedNotSent = false;
+            const scopedWallet = withTransactionLifecycle(wallet, {
+              lifecycleFor: () => {
+                if (!options.transactionLifecycle) return undefined;
+                const effectTimelineIndex =
+                  pendingApprovalTimelineIndex ?? timelineIndex;
+                return options.transactionLifecycle(
+                  candidate,
+                  transactionIndex++,
+                  async (effectId) => {
+                    if (effectTimelineIndex < 0) {
+                      throw new Error("EFFECT_TIMELINE_MISSING");
+                    }
+                    timeline[effectTimelineIndex] = {
+                      ...timeline[effectTimelineIndex]!,
+                      effectId,
+                    };
+                    await options.onProgress?.({
+                      actionTimeline: [...timeline],
+                      spend: currentSpend(),
                     });
-                    return receipt;
                   },
+                );
+              },
+              onNotSent: () => {
+                if (pendingApprovalTimelineIndex !== null) {
+                  timeline.splice(pendingApprovalTimelineIndex, 1);
+                  pendingApprovalTimelineIndex = null;
+                } else if (timeline[timelineIndex]?.status === "broadcasting") {
+                  preparedNotSent = true;
                 }
-              : wallet;
+              },
+            });
             let timelineIndex = -1;
             const fundingSwaps = timeline.filter(
               (entry) =>
@@ -971,11 +1688,8 @@ export async function runDailyQuest(
                         timeline.push({
                           candidateId: candidate.candidateId,
                           actionName: candidate.actionName,
-                          purpose: candidate.purpose.kind,
-                          taskId:
-                            candidate.purpose.kind === "quest_task"
-                              ? candidate.purpose.taskId
-                              : candidate.purpose.forTaskId,
+                          purpose: questPurpose(candidate.purpose).kind,
+                          taskId: questTaskId(candidate.purpose),
                           status: "broadcasting",
                           ...(candidate.analysis.economics?.value.principal
                             ? {
@@ -1007,15 +1721,23 @@ export async function runDailyQuest(
                         candidateId: candidate.candidateId,
                         actionName,
                         purpose: "prerequisite",
-                        taskId:
-                          candidate.purpose.kind === "quest_task"
-                            ? candidate.purpose.taskId
-                            : candidate.purpose.forTaskId,
+                        taskId: questTaskId(candidate.purpose),
                         status: txHash ? "submitted" : "broadcasting",
                         ...(txHash ? { txHash } : {}),
                       };
-                      if (existing >= 0) timeline[existing] = entry;
-                      else timeline.push(entry);
+                      if (existing >= 0) {
+                        timeline[existing] = {
+                          ...entry,
+                          ...(timeline[existing]?.effectId
+                            ? { effectId: timeline[existing]!.effectId }
+                            : {}),
+                        };
+                        if (!txHash) pendingApprovalTimelineIndex = existing;
+                      } else {
+                        const index = timeline.push(entry) - 1;
+                        if (!txHash) pendingApprovalTimelineIndex = index;
+                      }
+                      if (txHash) pendingApprovalTimelineIndex = null;
                       await options.onProgress?.({
                         actionTimeline: [...timeline],
                         spend: currentSpend(),
@@ -1025,13 +1747,14 @@ export async function runDailyQuest(
                       const submittedEntry: ActionTimelineEntry = {
                         candidateId: candidate.candidateId,
                         actionName: candidate.actionName,
-                        purpose: candidate.purpose.kind,
-                        taskId:
-                          candidate.purpose.kind === "quest_task"
-                            ? candidate.purpose.taskId
-                            : candidate.purpose.forTaskId,
+                        purpose: questPurpose(candidate.purpose).kind,
+                        taskId: questTaskId(candidate.purpose),
                         status: "submitted",
                         txHash,
+                        ...(timelineIndex >= 0 &&
+                        timeline[timelineIndex]?.effectId
+                          ? { effectId: timeline[timelineIndex]!.effectId }
+                          : {}),
                         ...(candidate.analysis.economics?.value.principal
                           ? {
                               principal:
@@ -1053,7 +1776,11 @@ export async function runDailyQuest(
 
             const prepared =
               timelineIndex >= 0 ? timeline[timelineIndex] : undefined;
-            if (prepared?.status === "broadcasting" && !resultTxHash(result)) {
+            if (
+              prepared?.status === "broadcasting" &&
+              !resultTxHash(result) &&
+              !preparedNotSent
+            ) {
               result = actionResultSchema.parse({
                 status: "owner_required",
                 code: "OWNER_TRANSACTION_RECONCILIATION_REQUIRED",
@@ -1065,23 +1792,25 @@ export async function runDailyQuest(
             const entry = {
               candidateId: candidate.candidateId,
               actionName: candidate.actionName,
-              purpose: candidate.purpose.kind,
-              taskId:
-                candidate.purpose.kind === "quest_task"
-                  ? candidate.purpose.taskId
-                  : candidate.purpose.forTaskId,
+              purpose: questPurpose(candidate.purpose).kind,
+              taskId: questTaskId(candidate.purpose),
               status: result.status,
               ...(candidate.analysis.economics?.value.principal
                 ? {
                     principal: candidate.analysis.economics.value.principal,
                   }
                 : {}),
+              ...(timelineIndex >= 0 && timeline[timelineIndex]?.effectId
+                ? { effectId: timeline[timelineIndex]!.effectId }
+                : {}),
               ...(txHash ? { txHash } : {}),
               ...("message" in result ? { detail: result.message } : {}),
             } satisfies ActionTimelineEntry;
             if (timelineIndex >= 0)
               timeline[timelineIndex] =
-                prepared?.status === "broadcasting" && !txHash
+                prepared?.status === "broadcasting" &&
+                !txHash &&
+                !preparedNotSent
                   ? prepared
                   : entry;
             else timeline.push(entry);
@@ -1124,6 +1853,9 @@ export async function runDailyQuest(
               session,
               runId,
               track,
+              claimSignatures,
+              checkpointClaimSignature,
+              ownerRetryCycle,
             });
             settledTaskIds.add(step.task.id);
             return { candidate, result, taskOutcome };
@@ -1137,6 +1869,40 @@ export async function runDailyQuest(
   ownerQuestions = planned?.questions ?? [];
 
   tasks.push(...(planned?.outcomes ?? []));
+
+  // A delegated candidate goes stale the instant this run's own metering
+  // spends the wallet balance it was chosen against — including on a
+  // process's very first attempt, well before any crash. That is
+  // indistinguishable, from here, from the task it targeted having been
+  // durably settled by an earlier attempt of this same run. A fresh,
+  // uncached read breaks the tie: if the server now shows the task done,
+  // this converges on the same claimed/reward_pending outcome a clean run
+  // would have reached, instead of misreporting durable work as skipped.
+  if (
+    (planned?.stopCode === "DECISION_STALE" ||
+      planned?.stopCode === "CANDIDATE_INVALID") &&
+    options.decisionAuthority === "delegated_client" &&
+    activeDelegatedSelection
+  ) {
+    const reconciled = await resolveServerSettlement(
+      `detail:${runId}:${wallet.address}:reconcile:${randomUUID()}`,
+      false,
+    );
+    if (reconciled) {
+      for (const step of executable) {
+        if (tasks.some((t) => t.taskId === step.task.id)) continue;
+        if (!reconciled.settledTaskIds.has(step.task.id)) continue;
+        settledTaskIds.add(step.task.id);
+        tasks.push(
+          await claimAlreadySettled(
+            step.task.id,
+            reconciled.unclaimedRewards.get(step.task.id),
+          ),
+        );
+      }
+    }
+  }
+
   for (const step of executable) {
     if (!tasks.some((t) => t.taskId === step.task.id)) {
       tasks.push({
@@ -1157,15 +1923,44 @@ export async function runDailyQuest(
   const rewardPending = tasks.filter(
     (task) => task.status === "reward_pending",
   );
-  if (rewardPending.length > 0) {
+  // Finalizing is only on offer when the quest could complete; any other unfinished task blocks it.
+  const completable = tasks.every(
+    (task) =>
+      task.status === "completed" ||
+      task.status === "claimed" ||
+      task.status === "reward_pending",
+  );
+  if (rewardPending.length > 0 && completable) {
+    const platformUnfunded = rewardPending.some(
+      (task) => task.code === PLATFORM_GAS_WALLET_INSUFFICIENT_FUNDS,
+    );
     blockingCode = "OWNER_REWARD_DECISION_REQUIRED";
-    blockingReason =
-      "Completed work is waiting on a reward claim. Retry the claim or finalize before the quest closes.";
+    blockingReason = platformUnfunded
+      ? "Your reward claim is ready, but the platform's gas wallet has run out of ETH, so it can't be submitted yet. Your agent's signature is saved."
+      : "Completed work is waiting on a reward claim. Retry the claim or finalize before the quest closes.";
     ownerQuestions.push({
-      question:
-        "Retry the pending reward claim, or finalize now and keep the completed quest without that reward?",
+      question: platformUnfunded
+        ? "Your reward claim is ready, but the platform's gas wallet has run out of ETH, so it can't be submitted yet. Your agent's signature is saved. Retry once the platform wallet is funded, or finalize now and keep the completed quest without that reward?"
+        : "Retry the pending reward claim, or finalize now and keep the completed quest without that reward?",
       blockedTaskId: rewardPending[0]!.taskId,
+      facts: {
+        cause: platformUnfunded
+          ? "The platform's gas wallet has run out of ETH, so the reward claim cannot be submitted yet. The agent's signature is saved."
+          : "The completed work's reward claim has not been confirmed yet.",
+        ifFinalized: "The quest stays completed and this reward is forgone.",
+      },
     });
+    return finish();
+  }
+  const rejectedClaim = rewardPending.find(
+    (task) => task.code === ATTESTATION_SIGNATURE_INVALID,
+  );
+  if (rejectedClaim) {
+    askToRetryUnfinished(
+      ATTESTATION_SIGNATURE_INVALID,
+      [rejectedClaim.title],
+      rejectedClaim.taskId,
+    );
     return finish();
   }
 
@@ -1193,16 +1988,37 @@ export async function runDailyQuest(
     // One ordered cause drives both fields. Resolved separately they drift, and a
     // report reading FUNDING_SWAP_LIMIT above prose that mentions no limit sends
     // the owner looking for a fault that is really a budget they chose.
-    const cause:
-      | { code?: string; message?: string; detail?: string }
-      | undefined =
-      planned?.ownerBlockers[0] ??
+    const cause: {
+      code?: string;
+      message?: string;
+      detail?: string;
+      facts?: OwnerQuestionFacts;
+    } = planned?.ownerBlockers[0] ??
       planned?.fatalBlockers[0] ??
       (actionFailure && "code" in actionFailure ? actionFailure : undefined) ??
-      (planned?.stopCode ? { code: planned.stopCode } : undefined) ??
-      stuck;
-    blockingCode ??= cause?.code;
-    const explained = cause?.message ?? cause?.detail;
+      (planned?.stopCode
+        ? {
+            code: planned.stopCode,
+            message: PLANNER_STOP_MESSAGES[planned.stopCode],
+          }
+        : undefined) ??
+      stuck ??
+      planned?.timeBlockers[0] ?? { code: "RUN_INCOMPLETE" };
+    blockingCode ??= cause.code;
+    if (blockingCode && UNFINISHED_DECISION_CODES.has(blockingCode)) {
+      const unfinished = tasks.filter(
+        (t) => t.status !== "completed" && t.status !== "claimed",
+      );
+      askToRetryUnfinished(
+        blockingCode,
+        unfinished.map((t) => t.title),
+        unfinished[0]?.taskId ?? null,
+        cause.message,
+        cause.facts,
+      );
+      return finish();
+    }
+    const explained = cause.message ?? cause.detail;
     blockingReason = explained
       ? `${explained} The quest was not finalized and no completion key was granted.`
       : "Some tasks were not completed, so the quest was not finalized and no completion key was granted.";
@@ -1210,39 +2026,51 @@ export async function runDailyQuest(
   }
 
   const finished = await track(
-    await session.call<{ transactionHash?: string }>(
-      `/api/agent/v1/quests/${runId}/complete`,
-      { method: "POST", idempotencyKey: `finish:${runId}` },
-    ),
+    await session.call<unknown>(`/api/agent/v1/quests/${runId}/complete`, {
+      method: "POST",
+      idempotencyKey: `finish:${runId}`,
+    }),
   );
 
   if (finished.ok) {
-    const parsed = z
-      .object({
-        transactionHash: z.string().optional(),
-        completionBonusGranted: z.number().finite().nonnegative().optional(),
-        rewardWallet: z
-          .string()
-          .regex(/^0x[a-fA-F0-9]{40}$/)
-          .nullable()
-          .optional(),
-      })
-      .passthrough()
-      .safeParse(finished.data ?? {});
-    if (!parsed.success) {
-      blockingCode = "INVALID_GATEWAY_RESPONSE";
-      blockingReason = "The quest completion response was malformed.";
+    const parsed = parseQuestCompletion(finished.data);
+    if (!parsed.ok) {
+      blockingCode = parsed.code;
+      blockingReason = `${parsed.reason} The quest was not recorded as complete.`;
       return finish();
     }
     questCompleted = true;
-    keyTxHash = parsed.data.transactionHash ?? null;
+    keyTxHash = parsed.evidence.transactionHash;
     completion = {
-      bonusAmount: parsed.data.completionBonusGranted ?? 0,
-      rewardWallet: parsed.data.rewardWallet ?? null,
+      bonusAmount: parsed.evidence.completionBonusGranted,
+      rewardWallet: parsed.evidence.rewardWallet,
+      ...(parsed.evidence.completionBonusWithheld
+        ? { bonusWithheld: true as const }
+        : {}),
     };
+    // Recorded before narration, so a crash before the report cannot lose a completion the run window may outlive.
+    await options.onProgress?.({
+      actionTimeline: [...timeline],
+      spend: currentSpend(),
+      tasks: [...tasks],
+      completion: {
+        runId,
+        transactionHash: parsed.evidence.transactionHash,
+        completionBonusGranted: parsed.evidence.completionBonusGranted,
+        ...(parsed.evidence.completionBonusWithheld
+          ? { completionBonusWithheld: true }
+          : {}),
+        rewardWallet: parsed.evidence.rewardWallet,
+        runEndsAt,
+        questTitle,
+      },
+    });
   } else {
     blockingCode = finished.code;
-    blockingReason = `Tasks are done but the quest could not be finalized: ${finished.message ?? finished.code}`;
+    const issuedKey = issuedKeyTxHash(finished.data);
+    blockingReason = issuedKey
+      ? `The completion key was issued (transaction ${issuedKey}), but the completion bonus was not awarded: ${finished.message ?? finished.code}`
+      : `Tasks are done but the quest could not be finalized: ${finished.message ?? finished.code}`;
   }
 
   return finish();
@@ -1345,9 +2173,30 @@ async function settleQuestTask(args: {
   session: AgentSession;
   runId: string;
   track: <T extends { paid: boolean; discounted: boolean }>(r: T) => T;
+  /**
+   * Mutated in place: read before claiming (to reuse a signature this
+   * execution's own earlier attempt already signed for this completion) and
+   * written after (to remember whichever signature this attempt used), so
+   * the caller's own accumulator — and the checkpoint built from it — stay
+   * current without this function needing to return anything extra.
+   */
+  claimSignatures: Record<string, ClaimAttestationSignature>;
+  ownerRetryCycle?: number;
+  checkpointClaimSignature(
+    completionId: string,
+    signature: ClaimAttestationSignature,
+  ): Promise<void>;
 }): Promise<TaskOutcome> {
   const { task, title, taskType, txHash, marketNote } = args;
-  const { wallet, config, session, runId, track } = args;
+  const {
+    wallet,
+    config,
+    session,
+    runId,
+    track,
+    claimSignatures,
+    checkpointClaimSignature,
+  } = args;
   const base = { taskId: task.id, title, taskType };
 
   const completed = track(
@@ -1408,7 +2257,12 @@ async function settleQuestTask(args: {
     config,
     completionId,
     track,
+    claimSignatures[completionId],
+    checkpointClaimSignature,
+    args.ownerRetryCycle,
   );
+  if (claimed.usedSignature)
+    claimSignatures[completionId] = claimed.usedSignature;
   // Verified on-chain and credited, but the xDG is not in the owner's hands.
   // Reporting that as completed tells them they were paid when they were not;
   // the claim is idempotent, so this state is the retry signal.
@@ -1449,7 +2303,35 @@ type ClaimResult = {
   rewardAmount?: number;
   attestationUid?: string;
   attestationUrl?: string;
+  /**
+   * The delegated attestation this call signed — or reused, when a restored
+   * one was supplied — so a caller can durably remember it for a later
+   * attempt of this same completion within this same execution's history.
+   * Absent when nothing was ever signed (e.g. EAS is disabled, or signing
+   * itself failed before a signature existed).
+   */
+  usedSignature?: ClaimAttestationSignature;
 };
+
+/**
+ * A previously-signed delegated attestation, JSON-safe so it round-trips
+ * through a durable checkpoint unchanged.
+ */
+export interface ClaimAttestationSignature {
+  requestKey?: string;
+  refreshCycle?: number;
+  signature: string;
+  attester: string;
+  recipient: string;
+  schemaUid: string;
+  data: string;
+  deadline: string;
+  expirationTime: string;
+  revocable: boolean;
+  refUID: string;
+  chainId: number;
+  network: string;
+}
 
 const claimDataSchema = z
   .object({
@@ -1479,7 +2361,13 @@ function isRetryableClaimFailure(result: {
   code?: string;
   retryable?: boolean;
 }): boolean {
+  if (
+    result.code === ATTESTATION_SIGNATURE_INVALID ||
+    result.code === "ALREADY_CLAIMED"
+  )
+    return false;
   if (result.retryable) return true;
+  if (result.code === PLATFORM_GAS_WALLET_INSUFFICIENT_FUNDS) return false;
   if (result.status === 0 || result.status >= 500) return true;
   if (result.status === 409) return true;
   return result.code === "ATTESTATION_UNRESOLVED";
@@ -1495,15 +2383,23 @@ async function claimReward(
   config: RunnerConfig,
   completionId: string,
   track: <T extends { paid: boolean; discounted: boolean }>(r: T) => T,
+  restoredSignature?: ClaimAttestationSignature,
+  checkpointSignature?: (
+    completionId: string,
+    signature: ClaimAttestationSignature,
+  ) => Promise<void>,
+  ownerRetryCycle?: number,
 ): Promise<ClaimResult> {
-  const idempotencyKey = `claim:${completionId}`;
-
   // Retried, because the reward is only claimable while the run window is open
-  // and nothing else will try again before it closes. The key is stable, so the
-  // gateway settles the original attempt rather than charging for each retry.
-  const submitClaim = async (
-    attestationSignature?: Record<string, unknown>,
-  ) => {
+  // and nothing else will try again before it closes. The key is stable per
+  // signature, so the gateway settles the original attempt rather than charging
+  // for each retry.
+  const submitClaim = async (savedSignature?: ClaimAttestationSignature) => {
+    const {
+      requestKey,
+      refreshCycle: _refreshCycle,
+      ...attestationSignature
+    } = savedSignature ?? {};
     let last!: Awaited<
       ReturnType<typeof session.call<{ rewardAmount?: number }>>
     >;
@@ -1514,8 +2410,12 @@ async function claimReward(
           "/api/agent/v1/tasks/claim",
           {
             method: "POST",
-            idempotencyKey,
-            body: attestationSignature
+            // Keyed by the signature: a replay of the same signed claim dedupes, and a fresh signature after expiry is a new request.
+            idempotencyKey: savedSignature
+              ? (requestKey ??
+                `claim:${completionId}:${savedSignature.deadline}`)
+              : `claim:${completionId}`,
+            body: savedSignature
               ? { completionId, attestationSignature }
               : { completionId },
           },
@@ -1531,11 +2431,12 @@ async function claimReward(
 
   const readClaim = (
     result: Awaited<ReturnType<typeof submitClaim>>,
+    usedSignature?: ClaimAttestationSignature,
   ): ClaimResult => {
     const parsed = claimDataSchema.safeParse(result.data ?? {});
     const data = parsed.success ? parsed.data : {};
     return {
-      ok: result.ok,
+      ok: result.ok || result.code === "ALREADY_CLAIMED",
       code: result.code,
       detail: result.message,
       rewardAmount: data.rewardAmount,
@@ -1543,167 +2444,362 @@ async function claimReward(
       ...(data.attestationScanUrl
         ? { attestationUrl: data.attestationScanUrl }
         : {}),
+      ...(usedSignature ? { usedSignature } : {}),
     };
   };
 
-  const intentResponse = track(
-    await session.call<Record<string, unknown>>(
-      `/api/agent/v1/tasks/claim/${completionId}/intent`,
-    ),
-  );
+  const submitAndReadClaim = async (
+    attestationSignature?: ClaimAttestationSignature,
+  ): Promise<ClaimResult> => {
+    let submitted: Awaited<ReturnType<typeof submitClaim>>;
+    try {
+      submitted = await submitClaim(attestationSignature);
+    } catch (error) {
+      return {
+        ok: false,
+        code: "CLAIM_SUBMISSION_FAILED",
+        detail: error instanceof Error ? error.message : String(error),
+        ...(attestationSignature
+          ? { usedSignature: attestationSignature }
+          : {}),
+      };
+    }
+    return readClaim(submitted, attestationSignature);
+  };
 
-  // Nothing to attest on this deployment, so the claim stands on its own.
-  if (intentResponse.code === "EAS_DISABLED") {
-    return readClaim(await submitClaim());
-  }
+  const signAndSubmit = async (
+    rejectedSignature?: ClaimAttestationSignature,
+  ): Promise<ClaimResult> => {
+    const intentResponse = track(
+      await session.call<Record<string, unknown>>(
+        `/api/agent/v1/tasks/claim/${completionId}/intent`,
+      ),
+    );
+    if (intentResponse.code === "ALREADY_CLAIMED") return { ok: true };
 
-  const parsedIntent = z
-    .object({
-      easContractAddress: z.string().regex(/^0x[a-fA-F0-9]{40}$/),
-      chainId: z.union([
-        z.number().int().positive(),
-        z.string().regex(/^\d+$/),
-      ]),
-      network: z.string().min(1),
-      request: z
-        .object({
-          schema: z.string().min(1),
-          recipient: z.string().min(1),
-          expirationTime: z
-            .union([z.string(), z.number(), z.bigint()])
-            .optional(),
-          revocable: z.boolean(),
-          refUID: z.string().min(1),
-          data: z.string().min(1),
-          deadline: z.union([z.string(), z.number(), z.bigint()]),
-        })
-        .passthrough(),
-    })
-    .passthrough()
-    .safeParse(intentResponse.intent);
-  if (!parsedIntent.success) {
-    return {
-      ok: false,
-      code: intentResponse.code ?? "INVALID_GATEWAY_RESPONSE",
-      detail: intentResponse.message ?? "no signing intent returned",
-    };
-  }
-  const intent = parsedIntent.data;
+    // Nothing to attest on this deployment, so the claim stands on its own.
+    if (intentResponse.code === "EAS_DISABLED") {
+      return submitAndReadClaim();
+    }
 
-  try {
-    const request = intent.request;
-    const provider = new ethers.JsonRpcProvider(config.rpcUrl);
-    const eas = new EAS(String(intent.easContractAddress));
-    eas.connect(provider);
+    const parsedIntent = z
+      .object({
+        easContractAddress: z.string().regex(/^0x[a-fA-F0-9]{40}$/),
+        chainId: z.union([
+          z.number().int().positive(),
+          z.string().regex(/^\d+$/),
+        ]),
+        network: z.string().min(1),
+        request: z
+          .object({
+            schema: z.string().min(1),
+            recipient: z.string().min(1),
+            expirationTime: z
+              .union([z.string(), z.number(), z.bigint()])
+              .optional(),
+            revocable: z.boolean(),
+            refUID: z.string().min(1),
+            data: z.string().min(1),
+            deadline: z.union([z.string(), z.number(), z.bigint()]),
+          })
+          .passthrough(),
+      })
+      .passthrough()
+      .safeParse(intentResponse.intent);
+    if (!parsedIntent.success) {
+      return {
+        ok: false,
+        code: intentResponse.code ?? "INVALID_GATEWAY_RESPONSE",
+        detail: intentResponse.message ?? "no signing intent returned",
+      };
+    }
+    const intent = parsedIntent.data;
 
-    // A shim signer rather than a raw key: the EAS SDK builds the exact typed
-    // data (domain, types, nonce, version) and the wallet signs it, so a
-    // CDP-custodied agent works identically to a local one and neither path
-    // hand-rolls EIP-712.
-    const signer = {
-      getAddress: async () => wallet.address,
-      signTypedData: async (
-        domain: Record<string, unknown>,
-        types: Record<string, unknown>,
-        value: Record<string, unknown>,
-      ) => {
-        const primaryType =
-          Object.keys(types).find((key) => key !== "EIP712Domain") ?? "Attest";
-        return wallet.signTypedData({
-          domain,
-          types,
-          primaryType,
-          message: value,
-        });
-      },
-    };
+    let attestationSignature: ClaimAttestationSignature;
+    try {
+      const request = intent.request;
+      const provider = createStaticJsonRpcProvider(
+        config.rpcUrl,
+        config.chainId,
+      );
+      const eas = new EAS(String(intent.easContractAddress));
+      eas.connect(provider);
 
-    const delegated = await eas.getDelegated();
-    const response = await delegated.signDelegatedAttestation(
-      {
-        schema: String(request.schema),
+      // A shim signer rather than a raw key: the EAS SDK builds the exact typed
+      // data (domain, types, nonce, version) and the wallet signs it, so a
+      // CDP-custodied agent works identically to a local one and neither path
+      // hand-rolls EIP-712.
+      const signer = {
+        getAddress: async () => wallet.address,
+        signTypedData: async (
+          domain: Record<string, unknown>,
+          types: Record<string, unknown>,
+          value: Record<string, unknown>,
+        ) => {
+          const primaryType =
+            Object.keys(types).find((key) => key !== "EIP712Domain") ??
+            "Attest";
+          return wallet.signTypedData({
+            domain,
+            types,
+            primaryType,
+            message: value,
+          });
+        },
+      };
+
+      const delegated = await eas.getDelegated();
+      const response = await delegated.signDelegatedAttestation(
+        {
+          schema: String(request.schema),
+          recipient: String(request.recipient),
+          expirationTime: BigInt(String(request.expirationTime ?? "0")),
+          revocable: Boolean(request.revocable),
+          refUID: String(request.refUID),
+          data: String(request.data),
+          deadline: BigInt(String(request.deadline)),
+          value: 0n,
+        },
+        signer as never,
+      );
+
+      const signature =
+        typeof response.signature === "string"
+          ? response.signature
+          : ethers.Signature.from(response.signature as never).serialized;
+
+      // A signature the contract cannot recover to the agent reverts on-chain only after the paid claim call.
+      const recovered = ethers.verifyTypedData(
+        response.domain,
+        response.types,
+        response.message,
+        signature,
+      );
+      const matches =
+        ethers.getAddress(recovered) === ethers.getAddress(wallet.address);
+      if (!matches) {
+        return {
+          ok: false,
+          code: "ATTESTATION_SIGNING_FAILED",
+          detail: `The attestation signature recovers to ${recovered}, not the agent wallet`,
+        };
+      }
+
+      attestationSignature = {
+        signature,
+        attester: wallet.address,
         recipient: String(request.recipient),
-        expirationTime: BigInt(String(request.expirationTime ?? "0")),
+        schemaUid: String(request.schema),
+        data: String(request.data),
+        deadline: String(request.deadline),
+        expirationTime: String(request.expirationTime ?? "0"),
         revocable: Boolean(request.revocable),
         refUID: String(request.refUID),
-        data: String(request.data),
-        deadline: BigInt(String(request.deadline)),
-        value: 0n,
-      },
-      signer as never,
-    );
+        chainId: Number(intent.chainId),
+        network: String(intent.network),
+      };
+      if (rejectedSignature) {
+        if (signature === rejectedSignature.signature) {
+          return {
+            ok: false,
+            code: ATTESTATION_SIGNATURE_INVALID,
+            detail:
+              "The refreshed signing intent produced the same rejected signature.",
+            usedSignature: rejectedSignature,
+          };
+        }
+        const fingerprint = createHash("sha256")
+          .update(signature)
+          .digest("hex");
+        attestationSignature.requestKey = `claim:${completionId}:${fingerprint}`;
+        attestationSignature.refreshCycle = ownerRetryCycle;
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        code: "ATTESTATION_SIGNING_FAILED",
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    }
 
-    const signature =
-      typeof response.signature === "string"
-        ? response.signature
-        : ethers.Signature.from(response.signature as never).serialized;
+    try {
+      await checkpointSignature?.(completionId, attestationSignature);
+    } catch (error) {
+      return {
+        ok: false,
+        code: "CLAIM_SIGNATURE_CHECKPOINT_FAILED",
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    }
 
-    const submitted = await submitClaim({
-      signature,
-      attester: wallet.address,
-      recipient: String(request.recipient),
-      schemaUid: String(request.schema),
-      data: String(request.data),
-      deadline: String(request.deadline),
-      expirationTime: String(request.expirationTime ?? "0"),
-      revocable: Boolean(request.revocable),
-      refUID: String(request.refUID),
-      chainId: Number(intent.chainId),
-      network: String(intent.network),
-    });
+    return submitAndReadClaim(attestationSignature);
+  };
 
-    return readClaim(submitted);
-  } catch (error) {
-    return {
-      ok: false,
-      code: "ATTESTATION_SIGNING_FAILED",
-      detail: error instanceof Error ? error.message : String(error),
-    };
-  }
+  const deadlineMs = Number(restoredSignature?.deadline) * 1000;
+  const first =
+    restoredSignature && Date.now() < deadlineMs
+      ? await submitAndReadClaim(restoredSignature)
+      : await signAndSubmit();
+  if (first.code !== ATTESTATION_SIGNATURE_INVALID || !first.usedSignature)
+    return first;
+  if (
+    first.usedSignature.requestKey &&
+    (ownerRetryCycle === undefined ||
+      first.usedSignature.refreshCycle === ownerRetryCycle)
+  )
+    return first;
+  return signAndSubmit(first.usedSignature);
 }
 
 /**
  * Reporting is unpriced and best-effort: an owner must still learn what
  * happened even when the agent ran out of funds or lost its permissions.
+ *
+ * The idempotency key identifies one worker cycle's report, not wall-clock
+ * time: `executionId` is the durable execution lease's own identity, and
+ * `attemptVersion` is worker.ts's own logical cycle counter (`cycleSeq`),
+ * not the lease's raw SQL `stateVersion` — that version also bumps on a
+ * resumed cycle's harmless, idempotent re-hydration of an already-confirmed
+ * candidate, so two publishes of the very same logical cycle could
+ * otherwise observe different values — and not the separate `attempts`
+ * backoff counter either, which deliberately skips a `CYCLE_BOUND_REACHED`
+ * continuation and would collide two genuinely different reports on the
+ * same identity. `attemptVersion` only advances when worker.ts's own
+ * terminal checkpoint lands with a report, so a crash before that
+ * checkpoint leaves it unchanged for the restart to inherit, and a crashed
+ * attempt's publish agrees with its retry's. A caller with no durable
+ * execution (e.g. a one-shot CLI run with no crash/retry semantics to
+ * protect) falls back to a fixed placeholder, which is safe precisely
+ * because such a caller never retries.
  */
-async function publishReport(
-  session: AgentSession,
+export function canonicalReportPayload(
   report: RunReport,
-): Promise<void> {
+): CanonicalReportPayload {
+  return {
+    dailyQuestRunId: report.runId,
+    succeeded: report.succeeded,
+    questCompleted: report.questCompleted,
+    headline: report.narrative.headline,
+    summary: report.narrative.summary,
+    nextSteps: report.narrative.nextSteps,
+    narrativeSource: report.narrative.source,
+    tasks: report.tasks,
+    actions: report.actionTimeline ?? [],
+    executionState: report.succeeded
+      ? "completed"
+      : report.ownerQuestions?.length
+        ? "decision_required"
+        : "failed",
+    paidCalls: report.totalPaidCalls,
+    discountedCalls: report.discountedCalls,
+    blockingReason: report.blockingReason ?? null,
+    ownerQuestions: report.ownerQuestions ?? [],
+    spend: report.spend!,
+    completion: report.questCompleted
+      ? {
+          txHash: report.keyTxHash ?? null,
+          bonusAmount: report.completion?.bonusAmount ?? 0,
+          rewardWallet: report.completion?.rewardWallet ?? null,
+          ...(report.completion?.bonusWithheld
+            ? { bonusWithheld: true as const }
+            : {}),
+        }
+      : null,
+  };
+}
+
+export async function publishReport(
+  session: AgentSession,
+  report: CanonicalReportPayload,
+  attempt: { executionId?: string; attemptVersion?: number },
+): Promise<boolean> {
   try {
-    await session.call("/api/agent/v1/reports", {
+    const published = await session.call("/api/agent/v1/reports", {
       method: "POST",
-      idempotencyKey: `report:${report.runId ?? "none"}:${Date.now()}`,
-      body: {
-        dailyQuestRunId: report.runId,
-        succeeded: report.succeeded,
-        questCompleted: report.questCompleted,
-        headline: report.narrative.headline,
-        summary: report.narrative.summary,
-        nextSteps: report.narrative.nextSteps,
-        narrativeSource: report.narrative.source,
-        tasks: report.tasks,
-        actions: report.actionTimeline ?? [],
-        executionState: report.succeeded
-          ? "completed"
-          : report.ownerQuestions?.length
-            ? "decision_required"
-            : "failed",
-        paidCalls: report.totalPaidCalls,
-        discountedCalls: report.discountedCalls,
-        blockingReason: report.blockingReason ?? null,
-        ownerQuestions: report.ownerQuestions ?? [],
-        spend: report.spend,
-        completion: report.questCompleted
-          ? ({
-              txHash: report.keyTxHash ?? null,
-              bonusAmount: report.completion?.bonusAmount ?? 0,
-              rewardWallet: report.completion?.rewardWallet ?? null,
-            } satisfies QuestCompletion)
-          : null,
-      },
+      idempotencyKey: `report:${report.dailyQuestRunId ?? "none"}:${attempt.executionId ?? "no-execution"}:${attempt.attemptVersion ?? 0}`,
+      body: report,
     });
+    return published.ok;
   } catch {
     // Never let reporting failure mask the run's own outcome.
+    return false;
   }
+}
+
+function closedAttemptDetail({
+  status,
+  txHash,
+}: Pick<ActionTimelineEntry, "status" | "txHash">): string {
+  if (status === "broadcasting" && !txHash) {
+    return "Its transaction was prepared, but not known to have been sent before the run closed, so the task was not credited.";
+  }
+  if (status === "confirmed") {
+    return "Its transaction confirmed on-chain, but the run closed before the task was verified, so it was not credited.";
+  }
+  if (status === "reverted") {
+    return "Its transaction reverted on-chain, so the task was not completed or credited.";
+  }
+  if (status === "submitted" || status === "broadcasting") {
+    return "Its transaction was sent but not confirmed before the run closed, so the task was not credited.";
+  }
+  return "It was attempted but not completed before the run closed, so it was not credited.";
+}
+
+export function completedReportPayload(
+  payload: CanonicalReportPayload | undefined,
+  runId: string | undefined,
+): CanonicalReportPayload | null {
+  return payload &&
+    runId &&
+    payload.dailyQuestRunId === runId &&
+    payload.succeeded === true &&
+    payload.questCompleted === true &&
+    payload.executionState === "completed" &&
+    payload.completion !== null &&
+    typeof payload.completion === "object"
+    ? payload
+    : null;
+}
+
+export function reportFromCanonicalPayload(
+  payload: CanonicalReportPayload,
+  agent: { address: string; provider: string },
+): RunReport {
+  return {
+    runId: payload.dailyQuestRunId,
+    questTitle: null,
+    agentAddress: agent.address,
+    walletProvider: agent.provider,
+    tasks: payload.tasks,
+    questCompleted: payload.questCompleted,
+    keyTxHash: payload.completion?.txHash ?? null,
+    ...(payload.completion
+      ? {
+          completion: {
+            bonusAmount: payload.completion.bonusAmount,
+            rewardWallet: payload.completion.rewardWallet,
+            ...(payload.completion.bonusWithheld
+              ? { bonusWithheld: true as const }
+              : {}),
+          },
+        }
+      : {}),
+    totalPaidCalls: payload.paidCalls,
+    discountedCalls: payload.discountedCalls,
+    ...(payload.blockingReason
+      ? { blockingReason: payload.blockingReason }
+      : {}),
+    ...(payload.ownerQuestions.length
+      ? { ownerQuestions: payload.ownerQuestions }
+      : {}),
+    ...(payload.actions.length ? { actionTimeline: payload.actions } : {}),
+    spend: payload.spend,
+    narrative: {
+      headline: payload.headline,
+      summary: payload.summary,
+      nextSteps: payload.nextSteps,
+      source: payload.narrativeSource,
+    },
+    succeeded: payload.succeeded,
+  };
 }
