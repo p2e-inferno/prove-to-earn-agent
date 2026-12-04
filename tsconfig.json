@@ -12,6 +12,7 @@
     "declaration": false,
     "noEmit": true,
     "isolatedModules": true,
+    "jsx": "react-jsx",
     "baseUrl": ".",
     "paths": {
       "@/*": ["./*"],
@@ -32,7 +33,9 @@
     "packages/agent-runner/src/**/*.ts",
     "packages/agent-contracts/src/**/*.ts",
     "packages/agent-identity/*/src/**/*.ts",
+    "packages/agent-identity/*/src/**/*.tsx",
     "packages/agent-identity/*/tests/**/*.ts",
+    "packages/agent-identity/*/tests/**/*.tsx",
     "examples/**/*.ts"
   ],
   "exclude": ["node_modules", "dist", "reference"]

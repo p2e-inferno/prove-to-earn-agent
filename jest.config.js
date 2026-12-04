@@ -24,6 +24,7 @@ module.exports = {
           module: "commonjs",
           moduleResolution: "node",
           esModuleInterop: true,
+          jsx: "react-jsx",
         },
       },
     ],
