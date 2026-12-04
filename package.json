@@ -6,7 +6,8 @@
   "workspaces": [
     "packages/agent-gateway",
     "packages/agent-runner",
-    "packages/agent-contracts"
+    "packages/agent-contracts",
+    "packages/agent-identity"
   ],
   "scripts": {
     "build": "tsc -b",

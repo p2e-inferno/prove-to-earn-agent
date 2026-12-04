@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM"],
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "jsx": "react-jsx",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "declaration": true,
+    "rootDir": ".",
+    "outDir": "dist",
+    "types": []
+  },
+  "include": ["ens/src/**/*.ts", "explorer/src/**/*.ts", "explorer/src/**/*.tsx"]
+}

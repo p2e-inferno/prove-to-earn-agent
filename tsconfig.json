@@ -21,7 +21,8 @@
       "@p2e/agent-gateway/*": ["./packages/agent-gateway/src/*"],
       "@p2e/agent-runner": ["./packages/agent-runner/src/index.ts"],
       "@p2e/agent-runner/*": ["./packages/agent-runner/src/*"],
-      "@p2e/agent-contracts": ["./packages/agent-contracts/src/index.ts"]
+      "@p2e/agent-contracts": ["./packages/agent-contracts/src/index.ts"],
+      "@p2e/agent-identity/*": ["./packages/agent-identity/*/src/index.ts"]
     },
     "types": ["node", "jest"]
   },
@@ -30,6 +31,8 @@
     "packages/agent-gateway/src/**/*.ts",
     "packages/agent-runner/src/**/*.ts",
     "packages/agent-contracts/src/**/*.ts",
+    "packages/agent-identity/*/src/**/*.ts",
+    "packages/agent-identity/*/tests/**/*.ts",
     "examples/**/*.ts"
   ],
   "exclude": ["node_modules", "dist", "reference"]
