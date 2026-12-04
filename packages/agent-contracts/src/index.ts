@@ -390,3 +390,5 @@ export const agentEnvelopeV1Schema = z.discriminatedUnion("ok", [
     })
     .strict(),
 ]);
+
+export * from "./registration-grant";
