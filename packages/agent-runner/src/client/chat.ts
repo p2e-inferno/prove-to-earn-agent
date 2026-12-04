@@ -92,7 +92,7 @@ export class ChatSession {
 
   async send(text: string, signal?: AbortSignal): Promise<string> {
     this.stopRequested = false;
-    this.messages.push({ role: "user", content: text });
+    this.remember({ role: "user", content: text });
     for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
       const response = await this.complete({
         model: this.deps.ready.config.llmModel,
@@ -109,17 +109,17 @@ export class ChatSession {
       });
       if (!response.success) {
         const message = `The language model request failed (${response.code}): ${this.redact(response.error)}`;
-        this.messages.push({ role: "assistant", content: message });
+        this.remember({ role: "assistant", content: message });
         return message;
       }
       if (!("toolCalls" in response)) {
-        this.messages.push({ role: "assistant", content: response.content });
+        this.remember({ role: "assistant", content: response.content });
         return response.content;
       }
-      this.messages.push(response.assistantMessage);
+      this.remember(response.assistantMessage);
       for (const call of response.toolCalls) {
         const output = await this.runTool(call.function.name, call.function.arguments);
-        this.messages.push({
+        this.remember({
           role: "tool",
           tool_call_id: call.id,
           content: this.truncate(this.redact(JSON.stringify(output ?? null))),
@@ -127,13 +127,35 @@ export class ChatSession {
       }
       if (this.stopRequested) {
         const message = "Stopped at your request. Ask me to continue whenever you are ready.";
-        this.messages.push({ role: "assistant", content: message });
+        this.remember({ role: "assistant", content: message });
         return message;
       }
     }
     const message = "I stopped after too many tool steps in one turn. Tell me how you'd like to continue.";
-    this.messages.push({ role: "assistant", content: message });
+    this.remember({ role: "assistant", content: message });
     return message;
+  }
+
+  // History is sent to the model on every round, so nothing enters it unredacted.
+  private remember(message: AIConversationMessage): void {
+    const content =
+      typeof message.content === "string"
+        ? this.redact(message.content)
+        : message.content?.map((part) =>
+            part.type === "text" ? { ...part, text: this.redact(part.text) } : part,
+          ) ?? null;
+    this.messages.push(
+      "tool_calls" in message
+        ? {
+            ...message,
+            content,
+            tool_calls: message.tool_calls.map((call) => ({
+              ...call,
+              function: { ...call.function, arguments: this.redact(call.function.arguments) },
+            })),
+          }
+        : ({ ...message, content } as AIConversationMessage),
+    );
   }
 
   private truncate(text: string): string {
