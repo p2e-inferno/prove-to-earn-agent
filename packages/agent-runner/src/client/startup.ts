@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { authorizationPolicyV1Schema } from "@p2e/agent-contracts";
 import type { ClientConfig } from "../config";
 import { AgentSession, AgentSessionError } from "../session";
 import { createLocalWallet, type AgentWallet } from "../wallet";
@@ -13,6 +14,46 @@ import { P2eMcpClient, describeMcpFailure, type RemoteTool } from "./mcp";
 
 // The only chain the bundled runner's protocol and verification paths support.
 export const RUNNER_SUPPORTED_CHAIN_IDS = [8453] as const;
+
+const signedPolicy = authorizationPolicyV1Schema.innerType().shape;
+
+const ownerLimitsSchema = z
+  .object({
+    actions: signedPolicy.actions,
+    maxX402PerRunRaw: signedPolicy.maxX402PerRunRaw,
+    minNativeReserveRaw: signedPolicy.minNativeReserveRaw,
+    maxFundingSwapsPerRun: signedPolicy.maxFundingSwapsPerRun,
+    maxSlippageBps: signedPolicy.maxSlippageBps,
+  })
+  .passthrough();
+
+export type OwnerPolicyLimits = z.infer<typeof ownerLimitsSchema>;
+
+// Local overrides may tighten the owner's signed limits, never relax them.
+export function applyOwnerPolicy(
+  config: ClientConfig,
+  policy: OwnerPolicyLimits | null | undefined,
+): ClientConfig {
+  if (!policy) return config;
+  const localReserve = config.minNativeReserveRaw;
+  return {
+    ...config,
+    maxX402PerRunRaw: policy.maxX402PerRunRaw,
+    maxFundingSwaps: Math.min(
+      config.maxFundingSwaps ?? policy.maxFundingSwapsPerRun,
+      policy.maxFundingSwapsPerRun,
+    ),
+    slippageBps: Math.min(
+      config.slippageBps ?? policy.maxSlippageBps,
+      policy.maxSlippageBps,
+    ),
+    minNativeReserveRaw:
+      localReserve && BigInt(localReserve) > BigInt(policy.minNativeReserveRaw)
+        ? localReserve
+        : policy.minNativeReserveRaw,
+    allowedActions: policy.actions,
+  };
+}
 
 const agentConfigSchema = z
   .object({
@@ -32,10 +73,7 @@ const agentConfigSchema = z
     authorization: z
       .object({
         id: z.string().nullish(),
-        policy: z
-          .object({ maxX402PerRunRaw: z.string().regex(/^\d+$/).optional() })
-          .passthrough()
-          .nullish(),
+        policy: ownerLimitsSchema.nullish(),
         policyHash: z.string().nullish(),
         expiresAt: z.string().nullish(),
       })
@@ -174,16 +212,15 @@ export async function startClient(
     return { kind: "wallet_mismatch", address, registeredWallet: platform.agent.wallet };
   }
 
-  // The owner's signed x402 budget applies to this chat session and to each run.
-  const maxX402PerRunRaw = platform.authorization?.policy?.maxX402PerRunRaw;
-  const budgeted: ClientConfig = maxX402PerRunRaw ? { ...config, maxX402PerRunRaw } : config;
+  // The owner's signed limits apply to this chat session and to each run.
+  const limited = applyOwnerPolicy(config, platform.authorization?.policy);
   const executionChainId = platform.agent.executionChainId ?? config.chainId;
   const executionSupported = (RUNNER_SUPPORTED_CHAIN_IDS as readonly number[]).includes(
     executionChainId,
   );
 
   const mcp = new P2eMcpClient({
-    session: new AgentSession(wallet, budgeted),
+    session: new AgentSession(wallet, limited),
     endpoint: endpoint.url,
     trustedOrigin: origin,
   });
@@ -220,7 +257,7 @@ export async function startClient(
 
   return {
     kind: "ready",
-    config: budgeted,
+    config: limited,
     wallet,
     mcp,
     remoteTools,

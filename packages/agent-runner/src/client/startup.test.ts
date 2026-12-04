@@ -21,7 +21,9 @@ jest.mock("./mcp", () => {
 import { privateKeyToAccount } from "viem/accounts";
 import { toCoinType } from "viem";
 import type { ClientConfig } from "../config";
-import { describeStartupState, startClient } from "./startup";
+import { authorizationPolicyV1Schema } from "@p2e/agent-contracts";
+import fixtures from "./__fixtures__/agentic-markets-fixtures.json";
+import { applyOwnerPolicy, describeStartupState, startClient } from "./startup";
 
 const KEY = `0x${"5c".repeat(32)}` as const;
 const ADDRESS = privateKeyToAccount(KEY).address;
@@ -98,7 +100,7 @@ describe("startClient", () => {
     });
   });
 
-  it("is ready with the platform's chain, ENS verification and the owner's x402 budget", async () => {
+  it("is ready with the platform's chain, ENS verification and the owner's signed limits", async () => {
     global.fetch = sessionOk();
     mockCallTool.mockResolvedValueOnce({
       ok: true,
@@ -113,7 +115,7 @@ describe("startClient", () => {
           ensName: "ember.p2einferno.eth",
           ensStatus: "ready",
         },
-        authorization: { id: "auth", policy: { maxX402PerRunRaw: "500000" }, policyHash: "0x", expiresAt: null },
+        authorization: fixtures.config.authorization,
       },
     });
     const state = await startClient(config, { ens: ens as never });
@@ -121,7 +123,13 @@ describe("startClient", () => {
     if (state.kind !== "ready") return;
     expect(state.executionChainId).toBe(8453);
     expect(state.executionSupported).toBe(true);
-    expect(state.config.maxX402PerRunRaw).toBe("500000");
+    expect(state.config).toMatchObject({
+      maxX402PerRunRaw: "500000",
+      maxFundingSwaps: 0,
+      slippageBps: 100,
+      minNativeReserveRaw: "2000000000000000",
+      allowedActions: fixtures.config.authorization.policy.actions,
+    });
     expect(state.identity.status).toBe("verified");
     expect(ens.getEnsAddress).toHaveBeenCalledWith(
       expect.objectContaining({ coinType: toCoinType(8453) }),
@@ -138,5 +146,49 @@ describe("startClient", () => {
     });
     const state = await startClient(config, { ens: ens as never });
     expect(state).toMatchObject({ kind: "ready", executionChainId: 10, executionSupported: false });
+  });
+});
+
+describe("applyOwnerPolicy", () => {
+  const policy = authorizationPolicyV1Schema.parse(fixtures.config.authorization.policy);
+
+  it("carries every signed limit the runner supports, keeping a zero funding-swap limit", () => {
+    const limited = applyOwnerPolicy(config, policy);
+    expect(limited).toMatchObject({
+      maxX402PerRunRaw: policy.maxX402PerRunRaw,
+      maxFundingSwaps: 0,
+      slippageBps: policy.maxSlippageBps,
+      minNativeReserveRaw: policy.minNativeReserveRaw,
+      allowedActions: policy.actions,
+    });
+  });
+
+  it("never lets local overrides relax the signed limits", () => {
+    const limited = applyOwnerPolicy(
+      { ...config, maxFundingSwaps: 5, slippageBps: 300, minNativeReserveRaw: "1" },
+      policy,
+    );
+    expect(limited).toMatchObject({
+      maxFundingSwaps: 0,
+      slippageBps: 100,
+      minNativeReserveRaw: policy.minNativeReserveRaw,
+    });
+  });
+
+  it("keeps local overrides that are stricter than the signed limits", () => {
+    const limited = applyOwnerPolicy(
+      { ...config, slippageBps: 50, minNativeReserveRaw: "3000000000000000" },
+      { ...policy, maxFundingSwapsPerRun: 4 },
+    );
+    expect(limited).toMatchObject({
+      maxFundingSwaps: 4,
+      slippageBps: 50,
+      minNativeReserveRaw: "3000000000000000",
+    });
+    expect(applyOwnerPolicy({ ...config, maxFundingSwaps: 1 }, { ...policy, maxFundingSwapsPerRun: 4 }).maxFundingSwaps).toBe(1);
+  });
+
+  it("leaves the configuration unchanged without a signed policy", () => {
+    expect(applyOwnerPolicy(config, null)).toBe(config);
   });
 });
