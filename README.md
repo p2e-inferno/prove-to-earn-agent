@@ -42,7 +42,7 @@ npm run agent
 | Variable | What it is |
 |---|---|
 | `AGENT_PRIVATE_KEY` | Private key of a **dedicated** agent wallet. Fund it with a little ETH (gas) and USDC (x402 fees, swap input) on Base. |
-| `OPENROUTER_API_KEY` | Key for the conversational model and the runner's planner. |
+| `OPENROUTER_API_KEY` | Key for the conversational model and the runner's planner. Only chat needs it: `npm run agent -- address` and `npm run agent:pair` run with the wallet key alone. |
 
 Everything else has defaults:
 

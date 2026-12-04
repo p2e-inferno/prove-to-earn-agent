@@ -60,6 +60,12 @@ describe("loadClientConfig", () => {
     );
   });
 
+  it("needs only the wallet key when the model is not used", () => {
+    delete process.env.OPENROUTER_API_KEY;
+    expect(loadClientConfig({ needsLlm: false }).agentPrivateKey).toBe(KEY);
+    expect(() => loadClientConfig()).toThrow(/^Missing OPENROUTER_API_KEY\./);
+  });
+
   it("rejects a malformed private key without echoing it", () => {
     process.env.AGENT_PRIVATE_KEY = "not-a-key-but-secret";
     expect(() => loadClientConfig()).toThrow(/32-byte hex/);
