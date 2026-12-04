@@ -1,6 +1,8 @@
 import {
   paidFetch,
+  paidRequest,
   type PaidFetchResult,
+  type RawPaidRequest,
   type UncertainPayment,
   type WorldDiscountEligibility,
   type X402PaymentLifecycle,
@@ -15,6 +17,16 @@ import {
 } from "./timeouts";
 
 const MAX_UNRESOLVED_PAYMENTS = 32;
+
+export class AgentPaymentError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "AgentPaymentError";
+  }
+}
 
 // Keeps the "Session" prefix that call() classifies as an authentication failure.
 export class AgentSessionError extends Error {
@@ -192,6 +204,51 @@ export class AgentSession {
       throw new Error("Session did not identify the agent execution mode");
     }
     return this.currentExecutionMode;
+  }
+
+  // For transports that need the server's own HTTP response; one idempotency key covers every attempt.
+  async request(url: string, request: RawPaidRequest): Promise<Response> {
+    const key = request.headers["idempotency-key"];
+    for (let attempt = 0; ; attempt += 1) {
+      const bearerToken = await this.bearer();
+      const { response, result } = await paidRequest(
+        this.wallet,
+        url,
+        {
+          ...request,
+          headers: { ...request.headers, authorization: `Bearer ${bearerToken}` },
+        },
+        {
+          body: request.body,
+          paymentLifecycle: this.paymentLifecycle,
+          onUncertainPayment: (payment) => this.holdUncertain(payment),
+          ...(this.paymentRemainingRaw !== null
+            ? { maxPaymentRaw: this.paymentRemainingRaw.toString() }
+            : {}),
+        },
+      );
+      const settled = this.resolveUncertain(key, result);
+      this.debit(settled.paidAmountRaw);
+      if (!response) {
+        throw new AgentPaymentError(
+          settled.code ?? "X402_PAYMENT_REFUSED",
+          settled.message ?? "The payment was refused.",
+        );
+      }
+      if (response.status === 401 && attempt === 0) {
+        this.invalidate();
+        continue;
+      }
+      return response;
+    }
+  }
+
+  private debit(paidAmountRaw: string | undefined): void {
+    if (!paidAmountRaw || this.paymentRemainingRaw === null) return;
+    this.paymentRemainingRaw =
+      this.paymentRemainingRaw > BigInt(paidAmountRaw)
+        ? this.paymentRemainingRaw - BigInt(paidAmountRaw)
+        : 0n;
   }
 
   /**
