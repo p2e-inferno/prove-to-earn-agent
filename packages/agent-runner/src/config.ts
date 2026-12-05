@@ -135,7 +135,7 @@ export function loadConfig(): RunnerConfig {
 }
 
 export const DEFAULT_CLIENT_GATEWAY_URL = "https://www.p2einferno.com";
-export const DEFAULT_CLIENT_LLM_MODEL = "google/gemini-2.5-flash";
+export const DEFAULT_CLIENT_LLM_MODEL = "google/gemini-3.1-flash-lite";
 
 export interface ClientConfig extends RunnerConfig {
   walletProvider: "local";

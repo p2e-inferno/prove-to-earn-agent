@@ -49,7 +49,7 @@ Everything else has defaults:
 | Variable | Default |
 |---|---|
 | `P2E_GATEWAY_URL` | `https://www.p2einferno.com` |
-| `AGENT_LLM_MODEL` | `google/gemini-2.5-flash` |
+| `AGENT_LLM_MODEL` | `google/gemini-3.1-flash-lite` |
 | `ALCHEMY_API_KEY` **or** `INFURA_API_KEY` | Public, rate-limited Base and Ethereum mainnet RPCs |
 
 For reliable RPC access, set one provider key, Alchemy or Infura, with Base mainnet and Ethereum mainnet enabled. The client builds both RPC URLs from it: Base for quests and balances, Ethereum mainnet for ENS. If both keys are set, Alchemy is used first. Runner tuning, such as a custom `AGENT_RPC_URL` or slippage, is in `.env.gateway.example`.
