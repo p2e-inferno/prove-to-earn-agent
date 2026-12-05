@@ -8,6 +8,7 @@ import type {
 import type { LocalExecutor } from "./execute";
 import { LOCAL_TOOLS, LOCAL_TOOL_NAMES, profileUrl, runLocalTool } from "./local-tools";
 import type { RemoteTool } from "./mcp";
+import { describeQuestTasks } from "./quest-view";
 import { createClientRedactor } from "./redact";
 import type { ReadyClient } from "./startup";
 
@@ -30,6 +31,7 @@ export function buildSystemPrompt(ready: ReadyClient, now = new Date()): string 
     "- Use quest_list to discover what you are eligible for, quest_assess or quest_details before committing, and quest_execute_local(runId) to complete a quest with your own wallet. quest_execute_all completes every executable quest in turn.",
     "- Some P2E Inferno tools cost a small x402 fee paid automatically in USDC from your wallet; mention it when it is relevant. Do not call paid tools repeatedly without need.",
     "- Report only what tool results actually say: real outcomes, transaction hashes, explorer links, xDG amounts. Never invent results, links or balances. If something failed or is incomplete, say so plainly with the reason and the next step.",
+    "- task_config amounts are raw on-chain units. When a task has a swap field, describe the task with it; never convert raw amounts yourself.",
     "- When a run returns ownerDecision, relay the question and where to resolve it to the owner exactly, and stop. Never answer an owner decision yourself and never claim it was resolved.",
     "- You cannot sign arbitrary messages, send arbitrary transactions or move funds outside quest execution. If asked, explain that execution is limited to bounded quest actions.",
     "- Keep answers concise and readable in a terminal.",
@@ -119,7 +121,7 @@ export class ChatSession {
         this.remember({
           role: "tool",
           tool_call_id: call.id,
-          content: this.truncate(this.redact(JSON.stringify(output ?? null))),
+          content: this.truncate(this.redact(JSON.stringify(describeQuestTasks(output ?? null)))),
         });
       }
       if (this.stopRequested) {

@@ -234,3 +234,5 @@ export const uniswapSwapAction: ActionDefinition<UniswapSwapInput> = {
     return confirmedResult(execution.txHash, execution.approvals);
   },
 };
+
+export { assetsFor as swapAssets, decimals as swapAssetDecimals };

@@ -159,6 +159,30 @@ describe("ChatSession", () => {
     });
   });
 
+  it("hands the model swap tasks in token units, not only raw on-chain amounts", async () => {
+    const task = {
+      task_type: "uniswap_swap",
+      task_config: { pair: "ETH_USDC", direction: "B_TO_A", required_amount_in: "100000" },
+    };
+    const callTool = jest.fn(async () => ({ ok: true, result: { runs: [{ id: "run-1", tasks: [task] }] } }));
+    const { complete, calls } = scriptedModel([
+      toolCall("quest_list", {}),
+      { success: true, content: "One quest.", model: "m" },
+    ]);
+    const session = new ChatSession({
+      ready: ready(callTool),
+      executor: new LocalExecutor({ createWorker: jest.fn(), executionChainId: 8453, ownerConsoleUrl: "x" }),
+      complete,
+      print: () => undefined,
+    });
+
+    await session.send("What quests am I eligible for?");
+
+    const toolMessage = String(calls[1]!.messages.at(-1)!.content);
+    expect(toolMessage).toContain('"swap":"Swap exactly 0.1 USDC for ETH"');
+    expect(toolMessage).toContain('"required_amount_in":"100000"');
+  });
+
   it("refuses tools that were not offered and malformed arguments", async () => {
     const { complete, calls } = scriptedModel([
       toolCall("send_transaction", { to: "0xdead", value: "1" }),
