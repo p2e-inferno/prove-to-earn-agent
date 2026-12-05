@@ -61,7 +61,7 @@ Hosted-only runner features came along unchanged: Vendor stage upgrades and UP r
 
 Changes made here on top of the sync point. Re-apply them after a re-sync, or better, land them upstream first:
 
-1. `src/session.ts`: structured `AgentSessionError` (backend `code`, `status`, `retryable`) instead of generic malformed-response errors, plus `invalidate()` for a single re-authentication after a 401.
+1. `src/session.ts`: structured `AgentSessionError` (backend `code`, `status`, `retryable`) instead of generic malformed-response errors, plus `invalidate()` for a single re-authentication after a 401. A reply without the gateway's error envelope is `GATEWAY_UNAVAILABLE` (5xx) or `GATEWAY_UNEXPECTED_RESPONSE` (anything else), never a session refusal.
 2. `src/paid-fetch.ts`: the 402 negotiation is split from response reading, and `paidRequest()` returns the raw HTTP `Response`. `AgentSession.request()` uses it for the MCP Streamable HTTP transport. `paidFetch()` behaves exactly as before.
 3. `src/config.ts`, `src/candidates.ts`: optional `allowedActions` (the owner's signed action/version allow-list). When it is set, candidate observation, prerequisite analysis and `executeCandidate()` refuse any action it does not list, with `ACTION_NOT_AUTHORIZED`. When it is unset, behaviour is unchanged.
 4. `src/actions/uniswap.ts`: exports its pair-to-asset mapping and asset decimals (`swapAssets`, `swapAssetDecimals`) so the terminal client can describe swap tasks in token units without a second copy of that table.
