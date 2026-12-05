@@ -61,11 +61,12 @@ function sessionFailure(
       }`,
     });
   }
+  // Refusals always carry the gateway envelope, so a bare response is never an authorization verdict.
   return new AgentSessionError(stage, {
-    code: response.status >= 500 ? "GATEWAY_UNAVAILABLE" : "SESSION_FAILED",
+    code: response.status >= 500 ? "GATEWAY_UNAVAILABLE" : "GATEWAY_UNEXPECTED_RESPONSE",
     status: response.status,
     retryable: response.status >= 500 || response.status === 0,
-    message: `malformed gateway response (HTTP ${response.status})`,
+    message: `the gateway did not return a P2E Inferno response (HTTP ${response.status})`,
   });
 }
 

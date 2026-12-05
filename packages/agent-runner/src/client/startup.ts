@@ -118,6 +118,9 @@ function sessionState(address: string, error: AgentSessionError): StartupState {
   if (error.code === "AGENT_NOT_READY" || error.code === "AGENT_REVOKED" || error.code === "AGENT_SUSPENDED") {
     return { kind: "not_ready", address, detail: error.message };
   }
+  if (error.code === "GATEWAY_UNEXPECTED_RESPONSE") {
+    return { kind: "unavailable", address, detail: `GATEWAY_UNEXPECTED_RESPONSE: HTTP ${error.status}` };
+  }
   if (error.retryable || error.status >= 500 || error.status === 0) {
     return { kind: "unavailable", address, detail: error.message };
   }
@@ -300,6 +303,12 @@ export function describeStartupState(
         "The client will not rebind either wallet. Use the AGENT_PRIVATE_KEY that was registered, or register this wallet.",
       ];
     case "unavailable":
+      if (state.detail.startsWith("GATEWAY_UNEXPECTED_RESPONSE")) {
+        return [
+          `P2E Inferno did not answer at ${site} (${state.detail.slice("GATEWAY_UNEXPECTED_RESPONSE: ".length)}, not a P2E Inferno response).`,
+          "Check that the site is running and that P2E_GATEWAY_URL in .env points to it, then try again.",
+        ];
+      }
       return state.detail.startsWith("GATEWAY_MISCONFIGURED")
         ? [
             `P2E Inferno at ${site} redirected the request, so no credentials were sent.`,

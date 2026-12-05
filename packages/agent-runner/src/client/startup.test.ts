@@ -85,6 +85,24 @@ describe("startClient", () => {
     expect(state).toMatchObject({ kind: "unavailable" });
   });
 
+  it("reports a non-P2E reply, such as an offline tunnel page, as unreachable rather than unauthorized", async () => {
+    global.fetch = jest.fn().mockResolvedValue(new Response("<html>tunnel not found</html>", { status: 404 }));
+    const state = await startClient(config, { ens: ens as never });
+    expect(state).toMatchObject({ kind: "unavailable" });
+    const message = describeStartupState(state as never, config.gatewayBaseUrl).join("\n");
+    expect(message).toContain("P2E Inferno did not answer at https://www.p2einferno.com (HTTP 404");
+    expect(message).toContain("P2E_GATEWAY_URL");
+    expect(message).not.toMatch(/authoriz/i);
+  });
+
+  it("still treats an envelope refusal on the session as unauthorized", async () => {
+    global.fetch = jest
+      .fn()
+      .mockResolvedValue(json(403, { ok: false, code: "OWNER_REVOKED_ACCESS", retryable: false }));
+    const state = await startClient(config, { ens: ens as never });
+    expect(state).toMatchObject({ kind: "unauthorized", code: "OWNER_REVOKED_ACCESS" });
+  });
+
   it("stops on a registered wallet that differs from the local key, without rebinding", async () => {
     global.fetch = sessionOk();
     mockCallTool.mockResolvedValueOnce({

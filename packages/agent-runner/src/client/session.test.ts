@@ -92,6 +92,19 @@ describe("AgentSession structured errors", () => {
     });
   });
 
+  it("never reads a 4xx without an envelope as a session refusal", async () => {
+    global.fetch = jest
+      .fn()
+      .mockResolvedValue(new Response("<html>not found</html>", { status: 404 }));
+    const error = await bearerError(new AgentSession(wallet, config));
+    expect(error).toMatchObject({
+      code: "GATEWAY_UNEXPECTED_RESPONSE",
+      status: 404,
+      retryable: false,
+    });
+    expect(error.message).toMatch(/^Session challenge failed: the gateway did not return a P2E Inferno response/);
+  });
+
   it("caches the token and signs a fresh challenge only after invalidate()", async () => {
     const fetchMock = jest
       .fn()
