@@ -55,11 +55,37 @@ export function toolDefinitions(remoteTools: RemoteTool[]): AIToolDefinition[] {
   return [...remote, ...LOCAL_TOOLS];
 }
 
+const TOOL_LABELS: Record<string, string> = {
+  quest_list: "Checking eligible quests",
+  quest_assess: "Assessing the quest",
+  quest_details: "Reading quest details",
+  resolve_daily_quest: "Looking up the quest",
+  agent_get_config: "Reading the agent configuration",
+  agent_get_usage: "Reading x402 usage",
+  agent_get_rewards: "Reading rewards",
+  get_owner_access: "Checking owner access",
+  list_current_executions: "Checking current runs",
+  list_recent_runs: "Reading recent runs",
+  query_owner_swaps: "Reading swap history",
+  wallet_balance: "Checking wallet balances",
+  quest_execute_local: "Running the quest with this wallet",
+  quest_execute_all: "Running every executable quest",
+  execution_status: "Checking the current run",
+  agent_identity: "Checking the agent identity",
+};
+
+export function toolLabel(name: string): string {
+  const fallback = name.replace(/_/g, " ");
+  return TOOL_LABELS[name] ?? fallback.charAt(0).toUpperCase() + fallback.slice(1);
+}
+
 export interface ChatDeps {
   ready: ReadyClient;
   executor: LocalExecutor;
   complete?: (options: AIRequestOptions) => Promise<AIResult>;
   print?: (line: string) => void;
+  // Shows raw tool names and arguments next to each progress line.
+  debug?: boolean;
 }
 
 export class ChatSession {
@@ -172,7 +198,11 @@ export class ChatSession {
     if (this.stopRequested) {
       return { ok: false, code: "STOPPED", message: "The owner asked to stop; not started." };
     }
-    this.print(`  → ${name}${Object.keys(args).length ? ` ${this.redact(JSON.stringify(args))}` : ""}`);
+    const label = toolLabel(name);
+    const detail = this.deps.debug
+      ? ` [${name}${Object.keys(args).length ? ` ${this.redact(JSON.stringify(args))}` : ""}]`
+      : "";
+    this.print(`  → ${label}${detail}`);
     try {
       if (LOCAL_TOOL_NAMES.has(name)) {
         return await runLocalTool(name, args, {
@@ -186,11 +216,11 @@ export class ChatSession {
         return { ok: false, code: "UNKNOWN_TOOL", message: `There is no tool named ${name}.` };
       }
       const result = await this.deps.ready.mcp.callTool(name, args);
-      if (!result.ok) this.print(`    ! ${name} failed${result.code ? ` (${result.code})` : ""}`);
+      if (!result.ok) this.print(`    ! ${label} failed${result.code ? ` (${result.code})` : ""}`);
       return result;
     } catch (error) {
       const message = this.redact(error instanceof Error ? error.message : String(error));
-      this.print(`    ! ${name} failed: ${message}`);
+      this.print(`    ! ${label} failed: ${message}`);
       return { ok: false, code: "TOOL_FAILED", message };
     }
   }

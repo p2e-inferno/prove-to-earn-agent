@@ -9,6 +9,7 @@ import { ChatSession } from "./chat";
 import { formatIdentity } from "./ens";
 import { LOCAL_EXECUTION_MODE, LocalExecutor } from "./execute";
 import { profileUrl } from "./local-tools";
+import { configureClientLogging, parseCliArgs } from "./logging";
 import {
   completePairing,
   describePairing,
@@ -25,6 +26,8 @@ import {
 } from "./startup";
 
 const say = (line = "") => stdout.write(`${line}\n`);
+const dim = (line: string) =>
+  stdout.isTTY && !process.env.NO_COLOR ? `\x1b[2m${line}\x1b[22m` : line;
 
 class InputClosed extends Error {}
 
@@ -130,7 +133,7 @@ async function connect(config: ClientConfig, rl: Interface): Promise<ReadyClient
   }
 }
 
-async function chat(config: ClientConfig, rl: Interface): Promise<void> {
+async function chat(config: ClientConfig, rl: Interface, debug: boolean): Promise<void> {
   say(`Agent wallet: ${createLocalWallet(config).address}`);
   const ready = await connect(config, rl);
   if (!ready) return;
@@ -144,7 +147,7 @@ async function chat(config: ClientConfig, rl: Interface): Promise<void> {
     executionChainId: ready.executionChainId,
     ownerConsoleUrl: ready.ownerConsoleUrl,
   });
-  const session = new ChatSession({ ready, executor, print: say });
+  const session = new ChatSession({ ready, executor, print: (line) => say(dim(line)), debug });
   const redact = createClientRedactor([config.agentPrivateKey]);
   banner(ready, session.toolNames().length);
 
@@ -194,7 +197,13 @@ async function chat(config: ClientConfig, rl: Interface): Promise<void> {
 
 async function main(): Promise<void> {
   loadEnv();
-  const command = process.argv[2] ?? "chat";
+  const { command, debug, unknownFlags } = parseCliArgs(process.argv.slice(2));
+  if (unknownFlags.length) {
+    say(`Unknown option ${unknownFlags.join(", ")}. Use: --debug.`);
+    process.exitCode = 1;
+    return;
+  }
+  configureClientLogging(debug);
   let config: ClientConfig;
   try {
     config = loadClientConfig({ needsLlm: command === "chat" });
@@ -212,7 +221,7 @@ async function main(): Promise<void> {
     if (command === "pair") {
       process.exitCode = (await pair(config, rl)) ? 0 : 1;
     } else if (command === "chat") {
-      await chat(config, rl);
+      await chat(config, rl, debug);
     } else {
       say(`Unknown command "${command}". Use: chat (default), pair, address.`);
       process.exitCode = 1;

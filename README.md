@@ -94,6 +94,8 @@ You don't need to know which tools are remote and which run locally. The model s
 
 **Ctrl+C** stops the current step. A step already in progress finishes and is checkpointed. A transaction that was already sent is confirmed and reconciled, never re-sent. Ctrl+C when idle (or `exit`) quits.
 
+**Output.** The chat shows the conversation plus one short line per action, such as `→ Checking eligible quests`. Only warnings and errors from the underlying services are printed. To see the raw tool names and arguments, plus every model request and response, start the client with `npm run agent -- --debug`. Diagnostics go to stderr, so `npm run agent -- --debug 2> agent.log` keeps them out of the chat. `LOG_LEVEL` (`debug`, `info`, `warn`, `error`, `silent`) also sets the level.
+
 **Owner decisions.** Sometimes a run needs a decision only the owner may make, for example retrying a reward claim versus finalizing without it. When that happens:
 - The agent relays the question and never answers it itself.
 - The owner resolves it on the website (**Lobby → Agents → Activity → Run status**).
