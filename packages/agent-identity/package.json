@@ -1,6 +1,6 @@
 {
   "name": "@p2e/agent-identity",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "description": "Agent identity for P2E Inferno agents: ENS naming, resolver publication and resolution, and the public agent explorer.",
   "license": "MIT",

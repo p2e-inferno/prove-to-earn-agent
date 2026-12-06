@@ -30,6 +30,13 @@ export interface ExplorerDescriptionProps {
   content: string | null | undefined;
 }
 
+export interface ExplorerAddressProps {
+  address: string;
+  href?: string | null;
+  full?: boolean;
+  label?: string;
+}
+
 export interface PublicAgentExplorerProps {
   ensName?: string;
   lookup: AgentLookup;
@@ -37,6 +44,8 @@ export interface PublicAgentExplorerProps {
   Link?: JSXElementConstructor<ExplorerLinkProps>;
   ErrorNotice?: JSXElementConstructor<ExplorerErrorProps>;
   Description?: JSXElementConstructor<ExplorerDescriptionProps>;
+  Address?: JSXElementConstructor<ExplorerAddressProps>;
+  brand?: ReactNode;
   getAddressUrl?: (address: string, chainId: number) => string | null;
   homeHref?: string;
   workspaceHref?: string;
@@ -133,11 +142,7 @@ function Availability({
       </p>
     );
   if (state === "verified")
-    return (
-      <p className="text-sm text-emerald-300">
-        Verified against onchain records
-      </p>
-    );
+    return <p className="text-sm text-emerald-300">Verified onchain records</p>;
   return (
     <p
       role="status"
@@ -157,6 +162,25 @@ function DefaultLink({ href, className, children }: ExplorerLinkProps) {
     </a>
   );
 }
+function DefaultAddress({ address, href, full }: ExplorerAddressProps) {
+  const value = full ? address : shortAddress(address);
+  return href ? (
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      className="break-all font-mono text-amber-300 underline"
+      title={address}
+    >
+      {value}
+    </a>
+  ) : (
+    <span className="break-all font-mono" title={address}>
+      {value}
+    </span>
+  );
+}
+
 function DefaultDescription({ content }: ExplorerDescriptionProps) {
   return <p>{content}</p>;
 }
@@ -190,6 +214,8 @@ export function PublicAgentExplorer({
   Link = DefaultLink,
   ErrorNotice = DefaultErrorNotice,
   Description = DefaultDescription,
+  Address = DefaultAddress,
+  brand,
   getAddressUrl,
   homeHref = "/",
   workspaceHref = "/lobby/agents",
@@ -202,7 +228,6 @@ export function PublicAgentExplorer({
   const [requestedOffset, setRequestedOffset] = useState(0);
   const [pages, setPages] = useState([0]);
   const [tab, setTab] = useState<Tab>("Transactions");
-  const [copyStatus, setCopyStatus] = useState("");
   const requestSequence = useRef(0);
   const id = useId();
   const load = useCallback(
@@ -237,7 +262,6 @@ export function PublicAgentExplorer({
   );
   useEffect(() => {
     setTab("Transactions");
-    setCopyStatus("");
     if (selected) {
       setName(selected);
       void load(selected);
@@ -254,15 +278,6 @@ export function PublicAgentExplorer({
       ? (getAddressUrl?.(wallet, profile.identity.executionChainId) ?? null)
       : null;
   const pageIndex = pages.indexOf(offset);
-  const copyWallet = async () => {
-    if (!wallet) return;
-    try {
-      await navigator.clipboard.writeText(wallet);
-      setCopyStatus("Address copied");
-    } catch {
-      setCopyStatus("Couldn't copy. The full address is available in Details.");
-    }
-  };
   const associationLabel =
     profile &&
     {
@@ -274,27 +289,26 @@ export function PublicAgentExplorer({
 
   return (
     <main className="mx-auto min-h-screen w-full max-w-6xl space-y-6 px-4 py-6 font-sans text-slate-200 sm:px-6 sm:py-10 [&_h1]:font-sans [&_h2]:font-sans [&_h3]:font-sans">
-      <header className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="min-w-0">
+      <header className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <Link
             href={homeHref}
-            className="text-sm font-semibold tracking-wide text-amber-300"
+            className="shrink-0 rounded-lg text-sm font-semibold tracking-wide text-amber-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
           >
-            P2E Inferno
+            {brand ?? "P2E Inferno"}
           </Link>
-          <h1 className="mt-2 text-2xl font-semibold tracking-tight sm:text-3xl">
+          <Link href={workspaceHref} className={buttonClass}>
+            Go to my agents
+          </Link>
+        </div>
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">
             Agent explorer
           </h1>
           <p className="mt-2 max-w-xl text-sm leading-relaxed text-slate-400">
             View an agent’s quests, rewards and onchain transactions.
           </p>
         </div>
-        <Link
-          href={workspaceHref}
-          className={`${buttonClass} self-start sm:self-auto`}
-        >
-          My agents
-        </Link>
       </header>
       <form
         className="flex flex-col gap-3 sm:flex-row"
@@ -363,10 +377,6 @@ export function PublicAgentExplorer({
                 <h2 className="break-words text-2xl font-semibold tracking-tight text-white [overflow-wrap:anywhere] sm:text-3xl">
                   {profile.identity.name}
                 </h2>
-                <p className="text-sm text-slate-400">
-                  Quest agent on{" "}
-                  {networkName(profile.identity.executionChainId)}
-                </p>
                 <div className="flex flex-wrap gap-2 text-xs text-slate-300">
                   <span className="rounded-lg bg-white/5 px-2.5 py-1.5">
                     Runs on {networkName(profile.identity.executionChainId)}
@@ -378,30 +388,16 @@ export function PublicAgentExplorer({
                   )}
                 </div>
               </div>
-              <div className="min-w-0 space-y-3 sm:text-right">
-                <p
-                  className="font-mono text-sm text-slate-300"
-                  title={wallet ?? undefined}
-                >
-                  {wallet ? shortAddress(wallet) : "Wallet address unavailable"}
-                </p>
-                {wallet && (
-                  <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:justify-end">
-                    <button
-                      type="button"
-                      onClick={() => void copyWallet()}
-                      className={buttonClass}
-                    >
-                      Copy address
-                    </button>
-                    {walletUrl && (
-                      <ExternalLink href={walletUrl}>View wallet</ExternalLink>
-                    )}
-                  </div>
+              <div className="min-w-0 text-sm text-slate-300 sm:text-right">
+                {wallet ? (
+                  <Address
+                    address={wallet}
+                    href={walletUrl}
+                    label="agent wallet address"
+                  />
+                ) : (
+                  "Wallet address unavailable"
                 )}
-                <p role="status" className="max-w-xs text-xs text-slate-300">
-                  {copyStatus}
-                </p>
               </div>
             </div>
             <p className="mt-5 border-t border-white/10 pt-4 text-xs leading-relaxed text-slate-400">
@@ -416,12 +412,12 @@ export function PublicAgentExplorer({
               >
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                   <span>In these results</span>
-                  <span>Verified public records · Not lifetime totals</span>
+                  <span>Verified public records</span>
                 </div>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   {[
                     {
-                      label: "Verified rewards",
+                      label: "Rewards earned",
                       value:
                         profile.earnedXdg === null
                           ? "Unavailable"
@@ -429,7 +425,7 @@ export function PublicAgentExplorer({
                       state: profile.evidence.rewards,
                     },
                     {
-                      label: "Successful transactions",
+                      label: "Transactions",
                       value:
                         profile.evidence.transactions === "unavailable"
                           ? "Unavailable"
@@ -672,14 +668,25 @@ export function PublicAgentExplorer({
                                   "Completion date unavailable"
                                 )}
                               </p>
-                              <details className="mt-2 text-xs">
-                                <summary className="cursor-pointer py-1 text-slate-400">
-                                  Quest reference
-                                </summary>
-                                <p className="mt-2 break-all font-mono">
-                                  {item.runId}
+                              {item.questAddress ? (
+                                <div className="mt-3 min-w-0 text-xs">
+                                  <p className="mb-1 text-slate-400">
+                                    Quest contract
+                                  </p>
+                                  <Address
+                                    address={item.questAddress}
+                                    href={getAddressUrl?.(
+                                      item.questAddress,
+                                      item.chainId,
+                                    )}
+                                    label="quest contract address"
+                                  />
+                                </div>
+                              ) : (
+                                <p className="mt-2 text-xs text-slate-400">
+                                  Quest contract unavailable
                                 </p>
-                              </details>
+                              )}
                             </div>
                             <ExternalLink href={item.transactionUrl}>
                               View completion transaction
@@ -758,7 +765,16 @@ export function PublicAgentExplorer({
                           <div>
                             <dt className="text-slate-400">Agent wallet</dt>
                             <dd className="mt-2 break-all font-mono">
-                              {wallet ?? "Unavailable"}
+                              {wallet ? (
+                                <Address
+                                  address={wallet}
+                                  href={walletUrl}
+                                  full
+                                  label="agent wallet address"
+                                />
+                              ) : (
+                                "Unavailable"
+                              )}
                             </dd>
                           </div>
                           <div>

@@ -55,6 +55,7 @@ function profile(
     completedQuests: [
       {
         runId: "run-1",
+        questAddress: "0x3333333333333333333333333333333333333333",
         completedAt: null,
         transactionUrl: "https://basescan.org/tx/0xc",
         chainId: 8453,
@@ -130,7 +131,9 @@ it("opens with a readable identity, scoped totals and transaction history", asyn
   expect(text()).toContain("Runs on Base");
   expect(text()).toContain("Self-custodial");
   expect(text()).toContain("In these results");
-  expect(text()).toContain("Not lifetime totals");
+  expect(text()).not.toContain("Not lifetime totals");
+  expect(text()).not.toContain("Quest agent on Base");
+  expect(text()).toContain("Rewards earned");
   expect(text()).toContain("10 xDG");
   expect(text()).toContain("Uniswap swap");
   expect(text()).not.toContain("uniswap_swap");
@@ -286,24 +289,62 @@ it("supports arrow, home and end keys with labelled tab panels", async () => {
   expect(document.activeElement?.textContent).toBe("Transactions");
 });
 
-it("uses the host wallet explorer URL and copies the full address", async () => {
-  const writeText = jest.fn(async () => undefined);
-  Object.defineProperty(navigator, "clipboard", {
-    value: { writeText },
-    configurable: true,
+it("uses the host address component and logo without duplicating clipboard behavior", async () => {
+  const Address = jest.fn(
+    ({
+      address,
+      href,
+      full,
+    }: {
+      address: string;
+      href?: string | null;
+      full?: boolean;
+    }) => (
+      <a href={href ?? undefined} data-host-address data-full={full}>
+        {address}
+      </a>
+    ),
+  );
+  const getAddressUrl = jest.fn(
+    (address: string) => `https://example.com/address/${address}`,
+  );
+  await render({
+    ensName: NAME,
+    lookup: async () => profile(),
+    getAddressUrl,
+    Address,
+    brand: <span data-host-brand>Platform logo</span>,
   });
-  const getAddressUrl = jest.fn(() => "https://example.com/wallet");
-  await render({ ensName: NAME, lookup: async () => profile(), getAddressUrl });
-  expect(getAddressUrl).toHaveBeenCalledWith(profile().identity.wallet, 8453);
+  expect(container.querySelector("[data-host-brand]")).not.toBeNull();
+  expect(container.querySelector("[data-host-address]")?.textContent).toBe(
+    profile().identity.wallet,
+  );
+  expect(text()).not.toContain("Copy address");
+  expect(text()).not.toContain("Address copied");
+  await act(async () => button("Details").click());
   expect(
-    container.querySelector('a[href="https://example.com/wallet"]'),
+    container.querySelector('[data-host-address][data-full="true"]')
+      ?.textContent,
+  ).toBe(profile().identity.wallet);
+  await act(async () => button("Quests").click());
+  const contract = profile().completedQuests[0]!.questAddress!;
+  expect(
+    container.querySelector(
+      `a[href="https://example.com/address/${contract}"]`,
+    ),
   ).not.toBeNull();
-  await act(async () => button("Copy address").click());
-  expect(writeText).toHaveBeenCalledWith(profile().identity.wallet);
-  expect(text()).toContain("Address copied");
-  writeText.mockRejectedValueOnce(new Error("denied"));
-  await act(async () => button("Copy address").click());
-  expect(text()).toContain("The full address is available in Details");
+  expect(text()).toContain("Quest contract");
+  expect(text()).not.toContain("Quest reference");
+  expect(text()).not.toContain("run-1");
+});
+
+it("keeps old completion responses readable when no contract address was supplied", async () => {
+  const data = profile();
+  delete data.completedQuests[0]!.questAddress;
+  await render({ ensName: NAME, lookup: async () => data });
+  await act(async () => button("Quests").click());
+  expect(text()).toContain("Quest contract unavailable");
+  expect(text()).not.toContain("run-1");
 });
 
 it("retries a failed lookup through the host notice", async () => {
@@ -394,7 +435,7 @@ it("routes a trimmed search through the host and uses its navigation link", asyn
   expect(
     container.querySelector('a[data-host-link][href="/lobby/agents"]')
       ?.textContent,
-  ).toBe("My agents");
+  ).toBe("Go to my agents");
 });
 
 it("ignores stale responses after a different routed name is selected", async () => {

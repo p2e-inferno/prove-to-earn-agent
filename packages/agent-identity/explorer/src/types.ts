@@ -38,6 +38,7 @@ export interface PublicTransactionEvidence {
 
 export interface PublicCompletedQuest {
   runId: string;
+  questAddress?: string | null;
   completedAt: string | null;
   transactionUrl: string | null;
   chainId: number;
