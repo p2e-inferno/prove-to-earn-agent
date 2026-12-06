@@ -63,6 +63,7 @@ const acquisitionSchema = z
     status: executionStatusSchema.optional(),
     checkpoint: z.record(z.unknown()).optional(),
     recovered: z.boolean().optional(),
+    next_retry_at: z.string().optional(),
   })
   .passthrough();
 
@@ -143,6 +144,10 @@ export interface WorkerCycle {
   failureClass?: FailureClass;
   detail?: string;
   code?: string;
+  /** Set on `waiting`: what the server is holding the run for. */
+  status?: ExecutionStatus;
+  /** Set on `waiting` when the server has scheduled the next attempt. */
+  retryAt?: string;
 }
 
 const defaultSleep = (ms: number) =>
@@ -523,7 +528,14 @@ export class AgentWorker {
     }
     // Backed off, or waiting on its owner. The server owns that decision so
     // every worker honours it identically.
-    if (data.outcome === "waiting") return { outcome: "waiting", runId };
+    if (data.outcome === "waiting") {
+      return {
+        outcome: "waiting",
+        runId,
+        ...(data.status ? { status: data.status } : {}),
+        ...(data.next_retry_at ? { retryAt: data.next_retry_at } : {}),
+      };
+    }
     if (!data.execution_id || !data.attempt_token) {
       return {
         outcome: "retry_scheduled",
