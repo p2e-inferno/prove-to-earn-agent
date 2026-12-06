@@ -444,6 +444,46 @@ describe("AgentWorker.runOnce", () => {
     expect(sleep).toHaveBeenCalledWith(1_000);
   });
 
+  it("shows saved action timelines and settled tasks to the display hooks, and ignores hooks that throw", async () => {
+    const submitted = {
+      actionName: "p2e_uniswap_swap",
+      purpose: "quest_task" as const,
+      taskId: "t1",
+      status: "submitted" as const,
+      txHash: "0xhash",
+    };
+    runDailyQuest.mockImplementationOnce(async (_wallet, _config, options) => {
+      await options.onProgress({ actionTimeline: [submitted] });
+      await options.onProgress({ actionTimeline: [{ ...submitted, status: "confirmed" }] });
+      options.onTaskSettling({ taskId: "t1", title: "Swap" });
+      options.onTaskSettled({ taskId: "t1", title: "Swap", taskType: "uniswap_swap", status: "claimed" });
+      return report();
+    });
+    route({
+      "/execution": (body) =>
+        (body as { operation: string }).operation === "acquire" ? acquired() : saved(),
+    });
+    const seen: string[] = [];
+    const onActionTimeline = jest.fn((timeline: Array<{ status: string }>) => {
+      seen.push(timeline[0]!.status);
+      throw new Error("display failed");
+    });
+
+    const onTaskSettling = jest.fn(() => {
+      seen.push("settling");
+      throw new Error("display failed");
+    });
+    const onTaskSettled = jest.fn((task: { status: string }) => {
+      seen.push(task.status);
+      throw new Error("display failed");
+    });
+
+    const cycle = await worker({ onActionTimeline, onTaskSettling, onTaskSettled }).runOnce("run-1");
+
+    expect(cycle.outcome).toBe("ran");
+    expect(seen).toEqual(["submitted", "confirmed", "settling", "claimed"]);
+  });
+
   it("retains a known hash in memory when its checkpoint fails", async () => {
     const submitted = {
       actionName: "p2e_uniswap_swap",

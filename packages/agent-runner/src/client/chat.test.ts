@@ -238,7 +238,11 @@ describe("ChatSession", () => {
       print: () => undefined,
     });
     await session.send("Complete it");
-    expect(createWorker).toHaveBeenCalledWith("run-1");
+    expect(createWorker).toHaveBeenCalledWith("run-1", {
+      onActionTimeline: expect.any(Function),
+      onTaskSettling: expect.any(Function),
+      onTaskSettled: expect.any(Function),
+    });
     expect(preflight).toHaveBeenCalled();
     expect(String(calls[1]!.messages.at(-1)!.content)).toContain('"outcome":"terminal"');
   });

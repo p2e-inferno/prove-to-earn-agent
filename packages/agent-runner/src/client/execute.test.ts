@@ -267,3 +267,47 @@ describe("LocalExecutor", () => {
     expect(result.summary).toMatch(/continue it/);
   });
 });
+
+describe("LocalExecutor step progress", () => {
+  it("prints each transaction and reward claim between the run's cycle lines", async () => {
+    const swap = {
+      candidateId: "swap-usdc",
+      actionName: "p2e_uniswap_swap",
+      purpose: "quest_task" as const,
+      taskId: "task-1",
+      principal: { asset: "USDC" as const, tokenAddress: null, decimals: 6, raw: "100000", formatted: "0.1" },
+    };
+    const outcomes: WorkerCycle[] = [{ outcome: "continue" }, { outcome: "ran", report: report() }];
+    const executor = new LocalExecutor({
+      createWorker: (_runId, display) => ({
+        preflight: async () => undefined,
+        runOnce: async () => {
+          if (outcomes.length === 2) {
+            display.onActionTimeline([{ ...swap, status: "submitted", txHash: TX }]);
+            display.onActionTimeline([{ ...swap, status: "confirmed", txHash: TX }]);
+            display.onTaskSettling({ taskId: "task-1", title: "Swap 0.1 USDC" });
+            display.onTaskSettled({ taskId: "task-1", title: "Swap 0.1 USDC", taskType: "uniswap_swap", status: "claimed", rewardAmount: 605 });
+          } else {
+            display.onActionTimeline([{ ...swap, status: "confirmed", txHash: TX }]);
+          }
+          return outcomes.shift()!;
+        },
+      }),
+      executionChainId: 8453,
+      ownerConsoleUrl: "https://p2einferno.com/lobby/agents",
+    });
+    const lines: string[] = [];
+
+    await executor.execute(RUN, (line) => lines.push(line));
+
+    expect(lines).toEqual([
+      "Checking network, contracts and execution mode",
+      `Executing run ${RUN}`,
+      "Swapping 0.1 USDC: sent 0xabab…abab",
+      "Swapping 0.1 USDC: confirmed",
+      'Claiming the reward for "Swap 0.1 USDC"…',
+      'Claimed 605 xDG for "Swap 0.1 USDC"',
+      `Continuing run ${RUN} (cycle 2)`,
+    ]);
+  });
+});

@@ -391,6 +391,7 @@ describe("runDailyQuest", () => {
       "/quests": () => listWith([swapTask("t1")]),
     });
 
+    const onTaskSettled = jest.fn();
     const report = await runDailyQuest(wallet, config, {
       restoredTimeline: [
         {
@@ -402,11 +403,13 @@ describe("runDailyQuest", () => {
           txHash: HASH,
         },
       ],
+      onTaskSettled,
     });
 
     expect(getTransactionReceipt).toHaveBeenCalledWith({ hash: HASH });
     expect(executeCandidate).not.toHaveBeenCalled();
     expect(report.tasks[0]?.status).toBe("claimed");
+    expect(onTaskSettled).toHaveBeenCalledWith(expect.objectContaining({ taskId: "t1", status: "claimed" }));
     expect(report.questCompleted).toBe(true);
     expect(report.succeeded).toBe(true);
   });
@@ -1785,6 +1788,30 @@ describe("runDailyQuest", () => {
     expect(report.questCompleted).toBe(false);
     expect(report.blockingCode).toBe("CYCLE_BOUND_REACHED");
     expect(report.succeeded).toBe(false);
+  });
+
+  it("shows each task as its settlement starts and ends, before the report is published", async () => {
+    modelPicksEveryCandidate();
+    const events: string[] = [];
+    route({
+      "/quests/run-1/start": () => okResult({}),
+      "/quests/run-1/complete": () => questFinalized(),
+      "/tasks/complete": () => okResult({ completionId: "c1" }),
+      "/intent": () => errResult("EAS_DISABLED"),
+      "/tasks/claim": () => okResult({ rewardAmount: 5 }),
+      "/reports": () => {
+        events.push("report");
+        return okResult({});
+      },
+      "/quests": () => listWith([swapTask("t1"), swapTask("t2")]),
+    });
+
+    await runDailyQuest(wallet, config, {
+      onTaskSettling: (task) => events.push(`${task.taskId}:settling`),
+      onTaskSettled: (task) => events.push(`${task.taskId}:${task.status}:${task.rewardAmount}`),
+    });
+
+    expect(events).toEqual(["t1:settling", "t1:claimed:5", "report"]);
   });
 
   it("neither narrates nor publishes a bounded cycle of a continuing execution", async () => {

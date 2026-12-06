@@ -1,6 +1,7 @@
 import { base, baseSepolia, mainnet } from "viem/chains";
 import type { RunReport } from "../run";
 import type { WorkerCycle } from "../worker";
+import { createStepReporter, type StepReporter } from "./run-steps";
 
 // The backend registers local agents as owner_invoked; preflight refuses any other mode.
 export const LOCAL_EXECUTION_MODE = "owner_invoked" as const;
@@ -47,7 +48,7 @@ export interface LocalExecutionResult {
 }
 
 export interface ExecutorOptions {
-  createWorker(runId: string): ExecutionWorker;
+  createWorker(runId: string, display: StepReporter): ExecutionWorker;
   executionChainId: number;
   ownerConsoleUrl: string;
   maxCycles?: number;
@@ -139,7 +140,7 @@ export class LocalExecutor {
     runId: string,
     progress: (line: string) => void,
   ): Promise<LocalExecutionResult> {
-    const worker = this.options.createWorker(runId);
+    const worker = this.options.createWorker(runId, createStepReporter(progress));
     progress("Checking network, contracts and execution mode");
     try {
       await worker.preflight();
