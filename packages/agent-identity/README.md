@@ -126,6 +126,7 @@ export default function AgentExplorerPage() {
 | `onSearch` | `(ensName) => void` | required; called with the trimmed name |
 | `Link` | component taking `{ href, className, children }` | plain `<a>` |
 | `ErrorNotice` | component taking `{ error, isRetrying, onRetry }` | minimal notice with a retry button |
+| `Description` | component taking `{ content }`, including null or undefined | escaped plain text; inject the host's sanitized rich-text component to preserve formatting |
 | `homeHref` / `workspaceHref` | `string` | `"/"` / `"/lobby/agents"` |
 
 - **Lookup helper.** `createAgentLookup({ baseUrl?, fetch? })` calls `GET <baseUrl>/api/agents/lookup?name=<ensName>&offset=<offset>`. On a non-2xx answer it throws `AgentLookupError { status, code }`, where `code` is the response's `error` field, for example `RATE_LIMITED`.
