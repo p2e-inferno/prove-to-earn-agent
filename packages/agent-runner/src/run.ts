@@ -112,6 +112,10 @@ export interface RunOptions {
    */
   attemptVersion?: number;
   decisionAuthority?: "platform_chat" | "delegated_client";
+  /** Display-only: told when a task's verification and reward claim start. */
+  onTaskSettling?(task: Pick<TaskOutcome, "taskId" | "title">): void;
+  /** Display-only: receives each task outcome as soon as the task is credited and claimed. */
+  onTaskSettled?(task: TaskOutcome): void;
   /** The owner's answer to the decision that paused this run, consumed by this attempt. */
   ownerResolution?: string;
   delegatedSelection?: {
@@ -496,6 +500,12 @@ export async function runDailyQuest(
     options.restoredSpend?.unresolvedPayments ?? [],
   );
   const tasks: TaskOutcome[] = [];
+  const settle = async (args: Parameters<typeof settleQuestTask>[0]) => {
+    options.onTaskSettling?.({ taskId: args.task.id, title: args.title });
+    const outcome = await settleQuestTask(args);
+    options.onTaskSettled?.(outcome);
+    return outcome;
+  };
   const restoredTaskOutcomeById = new Map(
     (options.restoredTaskOutcomes ?? []).map((outcome) => [
       outcome.taskId,
@@ -1488,7 +1498,7 @@ export async function runDailyQuest(
 
     const task = taskById.get(entry.taskId);
     if (!task) continue;
-    const taskOutcome = await settleQuestTask({
+    const taskOutcome = await settle({
       task,
       title: String(task.title ?? task.task_type ?? task.id),
       taskType: String(task.task_type ?? "unknown"),
@@ -1843,7 +1853,7 @@ export async function runDailyQuest(
             );
             if (!step) return { candidate, result };
 
-            const taskOutcome = await settleQuestTask({
+            const taskOutcome = await settle({
               task: step.task,
               title: step.title,
               taskType: step.taskType,

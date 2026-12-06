@@ -118,6 +118,12 @@ export interface WorkerOptions {
   onHeartbeat?(input: { executionId: string }): Promise<void>;
   onQuestStarted?(input: { executionId: string }): Promise<void>;
   onQuestStartRequested?(input: { executionId: string }): Promise<void>;
+  /** Display-only: receives each checkpointed action timeline; a throw here never affects the run. */
+  onActionTimeline?(timeline: ActionTimelineEntry[]): void;
+  /** Display-only: told when a task's verification and reward claim start; a throw here never affects the run. */
+  onTaskSettling?(task: Pick<TaskOutcome, "taskId" | "title">): void;
+  /** Display-only: receives each task outcome as it settles; a throw here never affects the run. */
+  onTaskSettled?(task: TaskOutcome): void;
 }
 
 export interface WorkerCycle {
@@ -141,6 +147,17 @@ export interface WorkerCycle {
 
 const defaultSleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+// A display hook is best-effort: its failure must never fail a run step.
+function displayOnly<T>(hook: ((value: T) => void) | undefined): (value: T) => void {
+  return (value) => {
+    try {
+      hook?.(value);
+    } catch {
+      return;
+    }
+  };
+}
 
 /** Exact codes that need the owner, matched before any pattern can mistake them for transient faults. */
 const OWNER_REQUIRED_CODES = new Set([
@@ -679,6 +696,8 @@ export class AgentWorker {
             ...(typeof ownerResolution === "string" ? { ownerResolution } : {}),
             executionId: lease.executionId,
             attemptVersion: cycleSeq,
+            onTaskSettling: displayOnly(this.options.onTaskSettling),
+            onTaskSettled: displayOnly(this.options.onTaskSettled),
             restoredTimeline: Array.isArray(carried.actionTimeline)
               ? (carried.actionTimeline as ActionTimelineEntry[])
               : [],
@@ -796,6 +815,7 @@ export class AgentWorker {
                 carried.reportPayloadCycleSeq = cycleSeq;
               }
               if (completion) carried.completionEvidence = completion;
+              displayOnly(this.options.onActionTimeline)(actionTimeline);
               await this.options.onHeartbeat?.({
                 executionId: lease.executionId,
               });
