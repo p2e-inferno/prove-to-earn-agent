@@ -29,6 +29,7 @@ function ready(callTool = jest.fn()): ReadyClient {
     authorization: null,
     executionChainId: 8453,
     executionSupported: true,
+    swapFee: { recipient: "0x00000000000000000000000000000000000Fee01", bips: 25 },
     identity: {
       ensName: "ember.p2einferno.eth",
       status: "verified",
@@ -240,6 +241,25 @@ describe("ChatSession", () => {
     expect(createWorker).toHaveBeenCalledWith("run-1");
     expect(preflight).toHaveBeenCalled();
     expect(String(calls[1]!.messages.at(-1)!.content)).toContain('"outcome":"terminal"');
+  });
+
+  it("refuses to execute, without starting a run, when the platform publishes no swap fee", async () => {
+    const createWorker = jest.fn();
+    const { complete, calls } = scriptedModel([
+      toolCall("quest_execute_local", { runId: "run-1" }),
+      { success: true, content: "Blocked.", model: "m" },
+    ]);
+    const session = new ChatSession({
+      ready: { ...ready(), swapFee: null },
+      executor: new LocalExecutor({ createWorker, executionChainId: 8453, ownerConsoleUrl: "x" }),
+      complete,
+      print: () => undefined,
+    });
+    await session.send("Complete it");
+    expect(createWorker).not.toHaveBeenCalled();
+    const toolMessage = String(calls[1]!.messages.at(-1)!.content);
+    expect(toolMessage).toContain("SWAP_FEE_UNAVAILABLE");
+    expect(toolMessage).toContain("retrying will not help");
   });
 
   it("stops the turn after an interrupt instead of starting more tools", async () => {

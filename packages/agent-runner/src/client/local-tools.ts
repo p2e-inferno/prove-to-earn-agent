@@ -125,6 +125,13 @@ function compact(result: LocalExecutionResult) {
   };
 }
 
+const SWAP_FEE_UNAVAILABLE = {
+  ok: false,
+  code: "SWAP_FEE_UNAVAILABLE",
+  message:
+    "P2E Inferno did not publish its swap fee settings, so this agent cannot build quest swaps. Nothing was sent. The platform operator must update P2E Inferno; retrying will not help until then.",
+} as const;
+
 export async function runLocalTool(
   name: string,
   args: Record<string, unknown>,
@@ -153,12 +160,14 @@ export async function runLocalTool(
           message: `P2E Inferno assigns execution chain ${ready.executionChainId}, which this runner does not support yet.`,
         };
       }
+      if (!ready.swapFee) return SWAP_FEE_UNAVAILABLE;
       return executor.execute(runId, ctx.progress);
     }
     case "quest_execute_all": {
       if (!ready.executionSupported) {
         return { ok: false, code: "UNSUPPORTED_EXECUTION_CHAIN", chainId: ready.executionChainId };
       }
+      if (!ready.swapFee) return SWAP_FEE_UNAVAILABLE;
       const listed = await ready.mcp.callTool("quest_list");
       if (!listed.ok) return { ok: false, step: "quest_list", ...(listed.result as object) };
       const runIds = runIdsFrom(listed.result);

@@ -5,6 +5,7 @@ import { stdin, stdout } from "node:process";
 import { loadClientConfig, type ClientConfig } from "../config";
 import { AgentWorker } from "../worker";
 import { createLocalWallet } from "../wallet";
+import { configureSwapFee } from "@vendor/uniswap/constants";
 import { ChatSession } from "./chat";
 import { formatIdentity } from "./ens";
 import { LOCAL_EXECUTION_MODE, LocalExecutor } from "./execute";
@@ -137,6 +138,7 @@ async function chat(config: ClientConfig, rl: Interface, debug: boolean): Promis
   say(`Agent wallet: ${createLocalWallet(config).address}`);
   const ready = await connect(config, rl);
   if (!ready) return;
+  if (ready.swapFee) configureSwapFee(ready.swapFee);
 
   const executor = new LocalExecutor({
     createWorker: (runId) =>
