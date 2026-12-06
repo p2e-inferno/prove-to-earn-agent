@@ -62,6 +62,7 @@ import {
   loadActiveAuthorization,
 } from "./headless-authorization";
 import { AGENT_CHAIN_ID } from "../env";
+import { GAS_RESERVE_WEI } from "@/packages/agent-runner/src/balances";
 
 const mockFindOwnedAgent = findOwnedAgent as jest.Mock;
 const mockLoadPermissions = loadPermissions as jest.Mock;
@@ -179,6 +180,39 @@ describe("live daily-quest permission bounds", () => {
     expect(headlessPolicyAllowsTemplate(policy, templateA)).toBe(true);
     expect(headlessPolicyAllowsTemplate(policy, templateB)).toBe(false);
   });
+});
+
+describe("createAuthorizationDraft: native reserve", () => {
+  it.each([
+    ["default", {}, GAS_RESERVE_WEI.toString()],
+    [
+      "explicit larger",
+      { minNativeReserveRaw: "2000000000000000" },
+      "2000000000000000",
+    ],
+    ["explicit zero", { minNativeReserveRaw: "0" }, "0"],
+  ])(
+    "uses the %s reserve in the persisted signing policy",
+    async (_label, reserve, expected) => {
+      const insert = jest.fn(async () => ({ error: null }));
+      mockCreateClient.mockReturnValue({ from: () => ({ insert }) });
+
+      const result = await createAuthorizationDraft({
+        agentId: AGENT_ID,
+        ownerUserId: OWNER_USER_ID,
+        ownerWallet: OWNER_WALLET,
+        policy: { ...validPolicy(), ...reserve },
+      });
+
+      expect(result.policy.minNativeReserveRaw).toBe(expected);
+      expect(insert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          policy: result.policy,
+          policy_hash: result.typedData.message.policyHash,
+        }),
+      );
+    },
+  );
 });
 
 describe("createAuthorizationDraft: nullable expiry", () => {
