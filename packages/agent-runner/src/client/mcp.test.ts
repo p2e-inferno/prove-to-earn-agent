@@ -14,7 +14,8 @@ import { withX402FromHTTPServer } from "@x402/next";
 import { createLocalWallet } from "../wallet";
 import { AgentSession } from "../session";
 import type { RunnerConfig } from "../config";
-import { P2eMcpClient, createMcpFetch } from "./mcp";
+import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { P2eMcpClient, createMcpFetch, describeMcpFailure } from "./mcp";
 
 // Real MCP SDK, x402 signing and @x402/next paywall; only the facilitator is stubbed.
 
@@ -335,5 +336,28 @@ describe("createMcpFetch", () => {
     });
     const [, sent] = request.mock.calls[0] as unknown as [string, { headers: Record<string, string> }];
     expect(sent.headers.authorization).toBeUndefined();
+  });
+});
+
+describe("describeMcpFailure", () => {
+  const sdkError = (status: number, body: string) =>
+    new StreamableHTTPError(status, `Error POSTing to endpoint: ${body}`);
+
+  it("classifies the SDK's HTTP errors by status", () => {
+    expect(describeMcpFailure(sdkError(401, '{"ok":false}')).code).toBe("AUTHORIZATION_REQUIRED");
+    expect(describeMcpFailure(sdkError(403, '{"ok":false,"code":"POLICY_DENIED"}')).code).toBe("POLICY_DENIED");
+    expect(describeMcpFailure(sdkError(404, "<html>")).code).toBe("MCP_UNAVAILABLE");
+    expect(describeMcpFailure(sdkError(429, "")).code).toBe("RATE_LIMITED");
+    expect(describeMcpFailure(sdkError(503, "<html>")).code).toBe("PLATFORM_UNAVAILABLE");
+  });
+
+  it("reports a JSON-RPC rejection as a rejected request, not an outage", () => {
+    const failure = describeMcpFailure(
+      sdkError(400, '{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error: Invalid JSON"},"id":null}'),
+    );
+    expect(failure).toEqual({
+      code: "MCP_REQUEST_REJECTED",
+      message: "JSON-RPC -32700 Parse error: Invalid JSON (HTTP 400)",
+    });
   });
 });
