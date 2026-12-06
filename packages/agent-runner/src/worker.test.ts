@@ -2077,11 +2077,15 @@ describe("AgentWorker.start", () => {
     ]);
   });
 
-  it("leaves a run alone while the server says it is not due", async () => {
+  it("leaves a run alone while the server says it is not due, and says when it is", async () => {
     route({
       "/execution": () =>
         okResult({
-          execution: { outcome: "waiting", status: "waiting_retry" },
+          execution: {
+            outcome: "waiting",
+            status: "waiting_retry",
+            next_retry_at: "2026-12-06T12:05:00.000Z",
+          },
         }),
     });
 
@@ -2091,6 +2095,10 @@ describe("AgentWorker.start", () => {
       "waiting",
       "waiting",
     ]);
+    expect(cycles[0]).toMatchObject({
+      status: "waiting_retry",
+      retryAt: "2026-12-06T12:05:00.000Z",
+    });
     expect(runDailyQuest).not.toHaveBeenCalled();
   });
 

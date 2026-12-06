@@ -167,6 +167,21 @@ describe("LocalExecutor", () => {
     expect(result.questCompleted).toBe(false);
   });
 
+  it("says whether a waiting run is held for a scheduled retry or for the owner", async () => {
+    const retry = scripted([
+      { outcome: "waiting", runId: RUN, status: "waiting_retry", retryAt: "2026-12-06T12:05:00.000Z" },
+    ]);
+    const retried = await executor(retry.worker).execute(RUN);
+    expect(retried.summary).toBe(
+      "P2E Inferno has scheduled this run's next attempt for 12:05 UTC. Nothing needs the owner; ask me to continue after that time.",
+    );
+
+    const decision = scripted([{ outcome: "waiting", runId: RUN, status: "decision_required" }]);
+    const decided = await executor(decision.worker).execute(RUN);
+    expect(decided.summary).toMatch(/decision only the owner can make/);
+    expect(decided.summary).toMatch(/Activity → Run status/);
+  });
+
   it("relays an owner decision with where to resolve it, and never answers it", async () => {
     const { worker, runOnce } = scripted([
       {

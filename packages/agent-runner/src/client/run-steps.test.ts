@@ -64,6 +64,18 @@ describe("describeTask", () => {
 });
 
 describe("createStepReporter", () => {
+  it("does not reprint transactions a resumed run restored from an earlier invocation", () => {
+    const lines: string[] = [];
+    const report = createStepReporter((line) => lines.push(line));
+    const second: ActionTimelineEntry = { ...swap("submitted", FUND_TX), candidateId: "swap-eth" };
+
+    report.onActionTimeline([swap("confirmed", SWAP_TX)]);
+    report.onActionTimeline([swap("confirmed", SWAP_TX), second]);
+    report.onActionTimeline([swap("confirmed", SWAP_TX), { ...second, status: "confirmed" }]);
+
+    expect(lines).toEqual(["Swapping 0.1 USDC: sent 0x91eb…4a26", "Swapping 0.1 USDC: confirmed"]);
+  });
+
   it("prints each status change once across repeated checkpoints, then the task's reward claim as it starts and ends", () => {
     const lines: string[] = [];
     const report = createStepReporter((line) => lines.push(line));

@@ -76,7 +76,10 @@ export function createStepReporter(print: (line: string) => void): StepReporter 
         const key = entry.candidateId ? `${entry.candidateId}:${entry.actionName}` : `${index}:${entry.actionName}`;
         const state = `${entry.status}:${entry.txHash ?? ""}`;
         if (printed.get(key) === state) return;
+        const firstSeen = !printed.has(key);
         printed.set(key, state);
+        // A new transaction is checkpointed as submitted first, so one first seen past that was sent by an earlier invocation.
+        if (firstSeen && entry.txHash && entry.status !== "submitted") return;
         print(describeStep(entry));
       });
     },

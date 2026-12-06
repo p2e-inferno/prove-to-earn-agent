@@ -81,6 +81,7 @@ describe("model context", () => {
     expect(prompt).not.toContain(OPENROUTER);
     expect(prompt).toContain("ember.p2einferno.eth");
     expect(prompt).toMatch(/Never answer an owner decision yourself/);
+    expect(prompt).toMatch(/Run or resume a quest only when the owner's latest message clearly asks you to/);
   });
 
   it("offers only remote MCP tools plus the bounded local tools", () => {
