@@ -236,11 +236,11 @@
         "maxServiceFeePerActionRaw": "50000",
         "maxServiceFeePerRunRaw": "500000",
         "maxServiceFeeRolling24hRaw": "2000000",
-        "minNativeReserveRaw": "2000000000000000",
+        "minNativeReserveRaw": "5000000000000",
         "maxFundingSwapsPerRun": 0,
         "maxSlippageBps": 100
       },
-      "policyHash": "0x8e7863618e438403b1b5aeb217abc495f99dedd302a9bf2510d375fe6481bd2a",
+      "policyHash": "0x9807f5b0ee7b9276db54edd26d80b745aabb7a4b8d98f5f135f4052fb3e90535",
       "expiresAt": null
     },
     "permissions": [

@@ -166,7 +166,7 @@ describe("startClient", () => {
       maxX402PerRunRaw: "500000",
       maxFundingSwaps: 0,
       slippageBps: 100,
-      minNativeReserveRaw: "2000000000000000",
+      minNativeReserveRaw: "5000000000000",
       allowedActions: fixtures.config.authorization.policy.actions,
     });
     expect(state.identity.status).toBe("verified");
