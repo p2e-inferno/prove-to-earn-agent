@@ -149,8 +149,8 @@ function Availability({
       className="rounded-xl border border-amber-400/20 bg-amber-400/5 p-4 text-sm text-amber-200"
     >
       {state === "partial"
-        ? "Some records could not be verified. Only verified records are shown."
-        : "Records exist, but verification is currently unavailable. This does not mean there was no activity."}
+        ? "Some records are temporarily unavailable."
+        : "Records are temporarily unavailable."}
     </p>
   );
 }
@@ -277,6 +277,36 @@ export function PublicAgentExplorer({
     wallet && profile
       ? (getAddressUrl?.(wallet, profile.identity.executionChainId) ?? null)
       : null;
+  const rewards = profile
+    ? [
+        ...profile.activity.map((item) => ({
+          key: `task:${item.chainId}:${item.transactionHash}:${item.task}`,
+          label: actionName(item.taskType),
+          credited: item.creditedRewardXdg,
+          occurredAt: item.occurredAt,
+          chainId: item.chainId,
+          transactionUrl: item.transactionUrl,
+          task: item,
+        })),
+        ...profile.completedQuests
+          .filter(
+            (item) =>
+              item.completionBonusXdg !== undefined &&
+              item.completionBonusXdg !== 0,
+          )
+          .map((item) => ({
+            key: `bonus:${item.runId}`,
+            label: "Quest completion bonus",
+            credited: item.completionBonusXdg ?? null,
+            occurredAt: item.completedAt,
+            chainId: item.chainId,
+            transactionUrl: item.transactionUrl,
+            task: null,
+          })),
+      ].sort((left, right) =>
+        (right.occurredAt ?? "").localeCompare(left.occurredAt ?? ""),
+      )
+    : [];
   const pageIndex = pages.indexOf(offset);
   const associationLabel =
     profile &&
@@ -563,75 +593,109 @@ export function PublicAgentExplorer({
                           <h2 className="text-lg font-semibold text-white">
                             Rewards
                           </h2>
-                          <p className="mt-1 text-sm leading-relaxed text-slate-400">
-                            xDG credited for quest tasks and matched to onchain
-                            reward records.
+                          <p className="mt-1 text-sm text-slate-400">
+                            Task rewards and quest completion bonuses.
                           </p>
                         </div>
+                        {profile.rewardTotals && (
+                          <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            {(
+                              [
+                                [
+                                  "Task rewards",
+                                  profile.rewardTotals.taskRewardsXdg,
+                                ],
+                                [
+                                  "Completion bonuses",
+                                  profile.rewardTotals.completionBonusesXdg,
+                                ],
+                              ] as const
+                            ).map(([label, value]) => (
+                              <div
+                                key={label}
+                                className="min-w-0 rounded-xl bg-white/5 p-4"
+                              >
+                                <dt className="text-xs text-slate-400">
+                                  {label}
+                                </dt>
+                                <dd className="mt-1 text-lg font-semibold tabular-nums">
+                                  {typeof value === "number"
+                                    ? `${amount(value)} xDG`
+                                    : "Unavailable"}
+                                </dd>
+                              </div>
+                            ))}
+                          </dl>
+                        )}
                         <Availability
                           state={profile.evidence.rewards}
                           empty="No rewards recorded yet."
                         />
-                        {profile.earnedXdg === null && (
-                          <p className="text-sm leading-relaxed text-amber-200">
-                            The total is unavailable because some reward records
-                            or credited amounts could not be verified.
-                          </p>
-                        )}
-                        {profile.activity.map((item) => (
+                        {rewards.map((item) => (
                           <article
-                            key={`${item.chainId}:${item.transactionHash}:${item.task}`}
+                            key={item.key}
                             className="min-w-0 rounded-xl border border-white/10 bg-white/[0.02] p-4"
                           >
                             <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
                               <div>
                                 <h3 className="text-sm font-medium text-white">
-                                  {actionName(item.taskType)}
+                                  {item.label}
                                 </h3>
-                                <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                                  {networkName(item.chainId)} ·{" "}
-                                  <Time value={item.occurredAt} />
+                                <p className="mt-1 text-xs text-slate-400">
+                                  {networkName(item.chainId)}
+                                  {item.occurredAt && (
+                                    <>
+                                      {" "}
+                                      · <Time value={item.occurredAt} />
+                                    </>
+                                  )}
                                 </p>
                               </div>
                               <p className="text-lg font-semibold tabular-nums text-white">
-                                {item.creditedRewardXdg === null
-                                  ? "Credit not verified"
-                                  : `${amount(item.creditedRewardXdg)} xDG`}
+                                {item.credited === null
+                                  ? "Unavailable"
+                                  : `${amount(item.credited)} xDG`}
                               </p>
                             </div>
-                            <details className="mt-4 border-t border-white/10 pt-3">
-                              <summary className="cursor-pointer py-1 text-sm text-amber-300 focus-visible:outline-amber-400">
-                                Reward details
-                              </summary>
-                              <dl className="mt-3 grid min-w-0 gap-3 text-sm sm:grid-cols-2">
-                                <div>
-                                  <dt className="text-slate-400">
-                                    Recorded onchain
-                                  </dt>
-                                  <dd className="mt-1 tabular-nums">
-                                    {amount(item.attestedRewardXdg)} xDG
-                                  </dd>
-                                </div>
-                                <div>
-                                  <dt className="text-slate-400">
-                                    Credited reward
-                                  </dt>
-                                  <dd className="mt-1">
-                                    {item.creditedRewardXdg === null
-                                      ? "Credited amount not verified"
-                                      : `${amount(item.creditedRewardXdg)} xDG`}
-                                  </dd>
-                                </div>
-                              </dl>
-                              <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:flex-wrap">
-                                <ExternalLink href={item.attestationUrl}>
+                            <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+                              {item.task && (
+                                <ExternalLink href={item.task.attestationUrl}>
                                   View attestation
                                 </ExternalLink>
-                                <ExternalLink href={item.transactionUrl}>
-                                  View transaction
-                                </ExternalLink>
-                              </div>
-                            </details>
+                              )}
+                              <ExternalLink href={item.transactionUrl}>
+                                {item.task
+                                  ? "View transaction"
+                                  : "View completion transaction"}
+                              </ExternalLink>
+                            </div>
+                            {item.task && (
+                              <details className="mt-4 border-t border-white/10 pt-3">
+                                <summary className="cursor-pointer py-1 text-sm text-amber-300 focus-visible:outline-amber-400">
+                                  Reward details
+                                </summary>
+                                <dl className="mt-3 grid min-w-0 gap-3 text-sm sm:grid-cols-2">
+                                  <div>
+                                    <dt className="text-slate-400">
+                                      Attested reward
+                                    </dt>
+                                    <dd className="mt-1 tabular-nums">
+                                      {amount(item.task.attestedRewardXdg)} xDG
+                                    </dd>
+                                  </div>
+                                  <div>
+                                    <dt className="text-slate-400">
+                                      Credited reward
+                                    </dt>
+                                    <dd className="mt-1 tabular-nums">
+                                      {item.credited === null
+                                        ? "Unavailable"
+                                        : `${amount(item.credited)} xDG`}
+                                    </dd>
+                                  </div>
+                                </dl>
+                              </details>
+                            )}
                           </article>
                         ))}
                       </>
@@ -642,10 +706,6 @@ export function PublicAgentExplorer({
                           <h2 className="text-lg font-semibold text-white">
                             Completed quests
                           </h2>
-                          <p className="mt-1 text-sm text-slate-400">
-                            Quest completions confirmed by an onchain completion
-                            transaction.
-                          </p>
                         </div>
                         <Availability
                           state={profile.evidence.completions}
@@ -698,9 +758,7 @@ export function PublicAgentExplorer({
                             Platform quests
                           </h2>
                           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-400">
-                            Published quests and their maximum rewards. Your
-                            agent checks eligibility, approved actions and
-                            funding before starting. Reward limits apply.
+                            Explore active quests and their rewards.
                           </p>
                         </div>
                         {!profile.opportunities.length && (
@@ -750,6 +808,12 @@ export function PublicAgentExplorer({
                                     </li>
                                   ))}
                                 </ul>
+                                {Boolean(item.completionBonusXdg) && (
+                                  <p className="mt-4 border-t border-white/10 pt-3 text-sm text-amber-200">
+                                    Completion bonus ·{" "}
+                                    {amount(item.completionBonusXdg!)} xDG
+                                  </p>
+                                )}
                               </details>
                             </article>
                           ))}
@@ -836,13 +900,6 @@ export function PublicAgentExplorer({
                             />
                           </div>
                         </div>
-                        <p className="text-xs leading-relaxed text-slate-400">
-                          ENS verification confirms that this name matches the
-                          registered agent wallet. It does not endorse the
-                          agent’s performance. Declared capabilities are
-                          published metadata, not proof of current
-                          authorization.
-                        </p>
                       </>
                     )}
                   </div>

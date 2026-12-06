@@ -144,7 +144,7 @@ it("opens with a readable identity, scoped totals and transaction history", asyn
   await act(async () => button("Details").click());
   expect(text()).toContain("Ethereum");
   expect(text()).toContain("Find quests · Complete quests");
-  expect(text()).toContain("not proof of current authorization");
+  expect(text()).not.toContain("not proof of current authorization");
 });
 
 it("passes the original descriptions to the host renderer in the relevant tabs", async () => {
@@ -165,7 +165,7 @@ it("passes the original descriptions to the host renderer in the relevant tabs",
     ),
   ).toEqual(["Swap ETH for USDC", "ETH to USDC"]);
   expect(text()).toContain("Platform quests");
-  expect(text()).toContain("eligibility, approved actions and funding");
+  expect(text()).toContain("Explore active quests and their rewards");
   expect(text()).toContain("Up to 15 xDG");
   expect(text()).not.toContain("Available opportunities");
   expect(text()).not.toContain("Configured maximum");
@@ -210,9 +210,9 @@ it("does not present unavailable records as zero earnings or zero transactions",
   });
   expect(text()).not.toContain("0 xDG");
   expect(text()).toContain("Verification unavailable");
-  expect(text()).toContain("This does not mean there was no activity");
+  expect(text()).toContain("Records are temporarily unavailable");
   await act(async () => button("Rewards").click());
-  expect(text()).toContain("The total is unavailable");
+  expect(text()).toContain("Records are temporarily unavailable");
   await act(async () => button("Quests").click());
   expect(text()).toContain("No completed quests recorded yet");
 });
@@ -223,9 +223,9 @@ it("keeps capped or unverified credit separate from the amount recorded onchain"
   data.evidence.rewards = "partial";
   await render({ ensName: NAME, lookup: async () => data });
   await act(async () => button("Rewards").click());
-  expect(text()).toContain("Credit not verified");
-  expect(text()).toContain("Recorded onchain10 xDG");
-  expect(text()).toContain("Credited amount not verified");
+  expect(text()).toContain("Unavailable");
+  expect(text()).toContain("Attested reward10 xDG");
+  expect(text()).toContain("Credited rewardUnavailable");
   expect(text()).toContain("Partially verified");
   const link = container.querySelector(
     'a[href="https://base.easscan.org/attestation/view/0xa"]',
@@ -455,4 +455,33 @@ it("ignores stale responses after a different routed name is selected", async ()
   await act(async () => resolveFirst(stale));
   expect(text()).toContain(NAME);
   expect(text()).not.toContain("first.p2einferno.eth");
+});
+
+it("shows actual task credits and completion bonuses with verification links", async () => {
+  const data = profile({
+    earnedXdg: 12,
+    rewardTotals: { taskRewardsXdg: 8, completionBonusesXdg: 4 },
+  });
+  data.activity[0]!.creditedRewardXdg = 8;
+  data.completedQuests[0]!.completionBonusXdg = 4;
+  data.opportunities[0]!.completionBonusXdg = 5;
+  await render({ ensName: NAME, lookup: async () => data });
+  expect(text()).toContain("12 xDG");
+  await act(async () => button("Rewards").click());
+  expect(text()).toContain("Task rewards8 xDG");
+  expect(text()).toContain("Completion bonuses4 xDG");
+  expect(text()).toContain("Quest completion bonus");
+  expect(
+    container.querySelector(
+      'a[href="https://base.easscan.org/attestation/view/0xa"]',
+    ),
+  ).not.toBeNull();
+  expect(
+    container.querySelector('a[href="https://basescan.org/tx/0xc"]')
+      ?.textContent,
+  ).toContain("View completion transaction");
+  expect(text()).not.toContain("The total is unavailable");
+  await act(async () => button("Quests").click());
+  expect(text()).toContain("Up to 15 xDG");
+  expect(text()).toContain("Completion bonus · 5 xDG");
 });
