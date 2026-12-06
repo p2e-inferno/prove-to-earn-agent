@@ -1,6 +1,8 @@
 // The public response of GET /api/agents/lookup?name=<ensName>&offset=<offset>.
-export type EvidenceAvailability = "none" | "verified" | "partial" | "unavailable";
-export type WalletAssociation = "verified" | "mismatch" | "unregistered" | "unavailable";
+export type EvidenceAvailability =
+  "none" | "verified" | "partial" | "unavailable";
+export type WalletAssociation =
+  "verified" | "mismatch" | "unregistered" | "unavailable";
 
 export interface PublicAgentIdentity {
   name: string;
@@ -38,6 +40,8 @@ export interface PublicTransactionEvidence {
 
 export interface PublicCompletedQuest {
   runId: string;
+  questAddress?: string | null;
+  completionBonusXdg?: number | null;
   completedAt: string | null;
   transactionUrl: string | null;
   chainId: number;
@@ -58,6 +62,7 @@ export interface PublicOpportunity {
   description?: string | null;
   tasks?: PublicOpportunityTask[] | null;
   maximumRewardXdg: number;
+  completionBonusXdg?: number;
   eligibility: string;
   evidence: string;
 }
@@ -69,6 +74,10 @@ export interface PublicAgentProfile {
   completedQuests: PublicCompletedQuest[];
   opportunities: PublicOpportunity[];
   earnedXdg: number | null;
+  rewardTotals?: {
+    taskRewardsXdg: number | null;
+    completionBonusesXdg: number | null;
+  };
   evidence: {
     rewards: EvidenceAvailability;
     transactions: EvidenceAvailability;
@@ -79,4 +88,7 @@ export interface PublicAgentProfile {
   nextOffset: number | null;
 }
 
-export type AgentLookup = (ensName: string, offset: number) => Promise<PublicAgentProfile>;
+export type AgentLookup = (
+  ensName: string,
+  offset: number,
+) => Promise<PublicAgentProfile>;
