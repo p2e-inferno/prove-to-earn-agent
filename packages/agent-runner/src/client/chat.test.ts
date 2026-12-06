@@ -134,6 +134,28 @@ describe("ChatSession", () => {
     expect(calls[1]!.messages.at(-1)).toMatchObject({ role: "tool", tool_call_id: "call-1" });
   });
 
+  it("prints a readable progress line per tool and keeps raw arguments for --debug", async () => {
+    const run = async (debug: boolean) => {
+      const lines: string[] = [];
+      const { complete } = scriptedModel([
+        toolCall("quest_assess", { runId: "run-1" }),
+        { success: true, content: "Assessed.", model: "m" },
+      ]);
+      const session = new ChatSession({
+        ready: ready(jest.fn(async () => ({ ok: true, result: {} }))),
+        executor: new LocalExecutor({ createWorker: jest.fn(), executionChainId: 8453, ownerConsoleUrl: "x" }),
+        complete,
+        print: (line) => lines.push(line),
+        debug,
+      });
+      await session.send("Assess it");
+      return lines;
+    };
+
+    expect(await run(false)).toEqual(["  → Assessing the quest"]);
+    expect(await run(true)).toEqual(['  → Assessing the quest [quest_assess {"runId":"run-1"}]']);
+  });
+
   it("redacts configured secrets a user pastes into chat before any model call", async () => {
     const { complete, calls } = scriptedModel([
       { success: true, content: `Noted ${KEY.slice(2)}.`, model: "m" },
