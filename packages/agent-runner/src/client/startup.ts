@@ -70,6 +70,13 @@ const agentConfigSchema = z
       })
       .passthrough(),
     permissions: z.array(z.unknown()).optional(),
+    swapFee: z
+      .object({
+        recipient: z.string().regex(/^0x[0-9a-fA-F]{40}$/),
+        bips: z.number().int().min(0).max(10_000),
+      })
+      .nullish()
+      .catch(null),
     authorization: z
       .object({
         id: z.string().nullish(),
@@ -94,6 +101,7 @@ export interface ReadyClient {
   authorization: AgentPlatformConfig["authorization"];
   executionChainId: number;
   executionSupported: boolean;
+  swapFee: { recipient: `0x${string}`; bips: number } | null;
   identity: AgentIdentity;
   endpoint: { url: string; source: "ens" | "configured"; note: string | null };
   ownerConsoleUrl: string;
@@ -268,6 +276,9 @@ export async function startClient(
     authorization: platform.authorization,
     executionChainId,
     executionSupported,
+    swapFee: platform.swapFee
+      ? { recipient: platform.swapFee.recipient as `0x${string}`, bips: platform.swapFee.bips }
+      : null,
     identity,
     endpoint,
     ownerConsoleUrl: ownerConsoleUrl(origin),

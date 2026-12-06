@@ -186,6 +186,25 @@ describe("startClient", () => {
     const state = await startClient(config, { ens: ens as never });
     expect(state).toMatchObject({ kind: "ready", executionChainId: 10, executionSupported: false });
   });
+
+  it("takes the swap fee from the platform, and stays ready without a usable one", async () => {
+    const start = async (swapFee: unknown) => {
+      global.fetch = sessionOk();
+      mockCallTool.mockResolvedValueOnce({
+        ok: true,
+        result: { agent: { id: "a", wallet: ADDRESS, status: "ready", executionChainId: 8453 }, swapFee },
+      });
+      return startClient(config, { ens: ens as never });
+    };
+    const recipient = "0x00000000000000000000000000000000000Fee01";
+
+    expect(await start(fixtures.config.swapFee)).toMatchObject({ kind: "ready", swapFee: fixtures.config.swapFee });
+
+    expect(await start({ recipient, bips: 25 })).toMatchObject({ kind: "ready", swapFee: { recipient, bips: 25 } });
+    expect(await start(undefined)).toMatchObject({ kind: "ready", swapFee: null });
+    expect(await start({ recipient: "not-an-address", bips: 25 })).toMatchObject({ kind: "ready", swapFee: null });
+    expect(await start({ recipient, bips: 20_000 })).toMatchObject({ kind: "ready", swapFee: null });
+  });
 });
 
 describe("applyOwnerPolicy", () => {

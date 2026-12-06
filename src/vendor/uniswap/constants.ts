@@ -73,7 +73,13 @@ export const FEE_CONFIG = {
   /** Fee recipient wallet address — from env var */
   feeRecipient: process.env
     .NEXT_PUBLIC_UNISWAP_FEE_WALLET as `0x${string}`,
-} as const;
+};
+
+// Self-custodial clients take the fee from the platform instead of host env.
+export function configureSwapFee(fee: { recipient: `0x${string}`; bips: number }): void {
+  FEE_CONFIG.feeRecipient = fee.recipient;
+  FEE_CONFIG.feeBips = fee.bips;
+}
 
 /** Default slippage tolerance in basis points */
 export const DEFAULT_SLIPPAGE_BPS = 150; // 1.5%
