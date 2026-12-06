@@ -141,10 +141,11 @@ async function chat(config: ClientConfig, rl: Interface, debug: boolean): Promis
   if (ready.swapFee) configureSwapFee(ready.swapFee);
 
   const executor = new LocalExecutor({
-    createWorker: (runId) =>
+    createWorker: (runId, display) =>
       new AgentWorker(ready.wallet, ready.config, {
         runId,
         requiredExecutionMode: LOCAL_EXECUTION_MODE,
+        ...display,
       }),
     executionChainId: ready.executionChainId,
     ownerConsoleUrl: ready.ownerConsoleUrl,
