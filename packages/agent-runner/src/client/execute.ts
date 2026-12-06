@@ -66,6 +66,20 @@ export function explorerTxUrl(chainId: number, txHash: string | null | undefined
   return explorer && txHash ? `${explorer}/tx/${txHash}` : null;
 }
 
+function waitingSummary(cycle: WorkerCycle, resolveAt: string): string {
+  if (cycle.status === "decision_required") {
+    return `P2E Inferno is holding this run for a decision only the owner can make. The owner can resolve it at ${resolveAt}; then ask me to continue.`;
+  }
+  const retryAt = cycle.retryAt ? new Date(cycle.retryAt) : null;
+  if (retryAt && !Number.isNaN(retryAt.getTime())) {
+    return `P2E Inferno has scheduled this run's next attempt for ${retryAt.toISOString().slice(11, 16)} UTC. Nothing needs the owner; ask me to continue after that time.`;
+  }
+  return (
+    "P2E Inferno is holding this run: it is waiting for the owner's decision or for a scheduled retry time. " +
+    `If a decision is pending, the owner can resolve it at ${resolveAt}; then ask me to continue.`
+  );
+}
+
 // Cancellation only stops further cycles, so a broadcast transaction is reconciled, never re-sent.
 export class LocalExecutor {
   private active: {
@@ -209,9 +223,7 @@ export class LocalExecutor {
         });
       case "waiting":
         return this.result(runId, "waiting", cycles, report, {
-          summary:
-            "P2E Inferno is holding this run: it is waiting for the owner's decision or for a scheduled retry time. " +
-            `If a decision is pending, the owner can resolve it at ${resolveAt}; then ask me to continue.`,
+          summary: waitingSummary(cycle, resolveAt),
           detail,
         });
       case "retry_scheduled":
