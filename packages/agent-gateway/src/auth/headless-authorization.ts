@@ -9,6 +9,7 @@ import {
 } from "@p2e/agent-contracts";
 import { createHeadlessAgentAdminClient } from "@adapters/datastore";
 import { DEFAULT_SLIPPAGE_BPS } from "@vendor/uniswap/constants";
+import { GAS_RESERVE_WEI } from "@/packages/agent-runner/src/balances";
 import {
   findOwnedAgent,
   hasCapability,
@@ -129,7 +130,7 @@ const DEFAULT_POLICY_LIMITS = {
   maxServiceFeePerActionRaw: "50000",
   maxServiceFeePerRunRaw: "500000",
   maxServiceFeeRolling24hRaw: "2000000",
-  minNativeReserveRaw: "2000000000000000", // 0.002 ETH kept for gas
+  minNativeReserveRaw: GAS_RESERVE_WEI.toString(),
   maxFundingSwapsPerRun: 20,
   maxSlippageBps: DEFAULT_SLIPPAGE_BPS,
 } as const;
