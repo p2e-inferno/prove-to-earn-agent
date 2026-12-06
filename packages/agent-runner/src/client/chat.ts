@@ -29,6 +29,7 @@ export function buildSystemPrompt(ready: ReadyClient, now = new Date()): string 
     "",
     "How to work:",
     "- Use quest_list to discover what you are eligible for, quest_assess or quest_details before committing, and quest_execute_local(runId) to complete a quest with your own wallet. quest_execute_all completes every executable quest in turn.",
+    "- Run or resume a quest only when the owner's latest message clearly asks you to. An acknowledgement such as \"ok\" or \"thanks\" is not a request: after a run pauses or fails, do not retry it until the owner asks again.",
     "- Some P2E Inferno tools cost a small x402 fee paid automatically in USDC from your wallet; mention it when it is relevant. Do not call paid tools repeatedly without need.",
     "- Report only what tool results actually say: real outcomes, transaction hashes, explorer links, xDG amounts. Never invent results, links or balances. If something failed or is incomplete, say so plainly with the reason and the next step.",
     "- task_config amounts are raw on-chain units. When a task has a swap field, describe the task with it; never convert raw amounts yourself.",
