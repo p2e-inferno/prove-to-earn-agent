@@ -1,13 +1,21 @@
 /** @jest-environment jsdom */
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { PublicAgentExplorer, type PublicAgentExplorerProps, type PublicAgentProfile } from "../src";
+import {
+  PublicAgentExplorer,
+  type PublicAgentExplorerProps,
+  type PublicAgentProfile,
+} from "../src";
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+(
+  globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
 
 const NAME = "ember.p2einferno.eth";
 
-function profile(overrides: Partial<PublicAgentProfile> = {}): PublicAgentProfile {
+function profile(
+  overrides: Partial<PublicAgentProfile> = {},
+): PublicAgentProfile {
   return {
     identity: {
       name: NAME,
@@ -45,7 +53,12 @@ function profile(overrides: Partial<PublicAgentProfile> = {}): PublicAgentProfil
       },
     ],
     completedQuests: [
-      { runId: "run-1", completedAt: null, transactionUrl: "https://basescan.org/tx/0xc", chainId: 8453 },
+      {
+        runId: "run-1",
+        completedAt: null,
+        transactionUrl: "https://basescan.org/tx/0xc",
+        chainId: 8453,
+      },
     ],
     opportunities: [
       {
@@ -54,14 +67,25 @@ function profile(overrides: Partial<PublicAgentProfile> = {}): PublicAgentProfil
         endsAt: "2026-12-05T00:00:00Z",
         title: "Swap on Uniswap",
         description: "Swap ETH for USDC",
-        tasks: [{ title: "Swap", description: "ETH to USDC", reward_amount: 10, task_type: "uniswap_swap" }],
+        tasks: [
+          {
+            title: "Swap",
+            description: "ETH to USDC",
+            reward_amount: 10,
+            task_type: "uniswap_swap",
+          },
+        ],
         maximumRewardXdg: 15,
         eligibility: "conditional",
         evidence: "public-platform-configuration",
       },
     ],
     earnedXdg: 10,
-    evidence: { rewards: "verified", transactions: "verified", completions: "verified" },
+    evidence: {
+      rewards: "verified",
+      transactions: "verified",
+      completions: "verified",
+    },
     earnedWindow: "this-page-of-evidenced-activity",
     observedAt: "2026-12-04T00:00:00Z",
     nextOffset: null,
@@ -81,7 +105,10 @@ afterEach(() => {
   container.remove();
 });
 
-async function render(props: Partial<PublicAgentExplorerProps> & Pick<PublicAgentExplorerProps, "lookup">) {
+async function render(
+  props: Partial<PublicAgentExplorerProps> &
+    Pick<PublicAgentExplorerProps, "lookup">,
+) {
   const onSearch = jest.fn();
   await act(async () => {
     root.render(<PublicAgentExplorer onSearch={onSearch} {...props} />);
@@ -91,117 +118,297 @@ async function render(props: Partial<PublicAgentExplorerProps> & Pick<PublicAgen
 
 const text = () => container.textContent ?? "";
 const button = (label: string) =>
-  Array.from(container.querySelectorAll("button")).find((element) => element.textContent?.includes(label))!;
+  Array.from(container.querySelectorAll("button")).find((element) =>
+    element.textContent?.includes(label),
+  )!;
 
-it("looks up the routed name and shows the identity and its public evidence", async () => {
+it("opens with a readable identity, scoped totals and transaction history", async () => {
   const lookup = jest.fn(async () => profile());
   await render({ ensName: NAME, lookup });
-
   expect(lookup).toHaveBeenCalledWith(NAME, 0);
-  expect(text()).toContain("Association: verified · ENS: ready");
-  expect(text()).toContain("Identity chain: 1 · Execution chain: 8453");
-  expect(text()).toContain("Capabilities: quest-discovery, quest-execution");
-  expect(text()).toContain("10 xDG matched to credited and attested amounts on this page.");
-  expect(text()).toContain("uniswap_swap: 10 xDG attested");
-  expect(text()).toContain("Transaction unavailable");
-  expect(text()).toContain("Run run-1 · Historical completion");
-  expect(text()).toContain("Configured maximum: 15 xDG");
-  const attestation = container.querySelector('a[href="https://base.easscan.org/attestation/view/0xa"]')!;
-  expect(attestation.getAttribute("target")).toBe("_blank");
-  expect(attestation.getAttribute("rel")).toBe("noreferrer");
+  expect(text()).toContain("ENS wallet verified");
+  expect(text()).toContain("Runs on Base");
+  expect(text()).toContain("Self-custodial");
+  expect(text()).toContain("In these results");
+  expect(text()).toContain("Not lifetime totals");
+  expect(text()).toContain("10 xDG");
+  expect(text()).toContain("Uniswap swap");
+  expect(text()).not.toContain("uniswap_swap");
+  expect(
+    container.querySelector("[role=tab][aria-selected=true]")?.textContent,
+  ).toBe("Transactions");
   expect(container.querySelector("input")!.value).toBe(NAME);
+  await act(async () => button("Details").click());
+  expect(text()).toContain("Ethereum");
+  expect(text()).toContain("Find quests · Complete quests");
+  expect(text()).toContain("not proof of current authorization");
 });
 
-it("passes identity, quest and task descriptions through the host renderer", async () => {
-  const Description = jest.fn(({ content }: { content: string | null | undefined }) => <div data-host-description>{content}</div>);
+it("passes the original descriptions to the host renderer in the relevant tabs", async () => {
+  const Description = jest.fn(
+    ({ content }: { content: string | null | undefined }) => (
+      <div data-host-description>{content}</div>
+    ),
+  );
   await render({ ensName: NAME, lookup: async () => profile(), Description });
-  expect(container.querySelectorAll("[data-host-description]")).toHaveLength(3);
-  const descriptions = Array.from(container.querySelectorAll("[data-host-description]")).map((element) => element.textContent);
-  expect(descriptions).toEqual(["Ember, a self-managed P2E Inferno economic agent", "Swap ETH for USDC", "ETH to USDC"]);
+  await act(async () => button("Details").click());
+  expect(container.querySelector("[data-host-description]")?.textContent).toBe(
+    profile().identity.description,
+  );
+  await act(async () => button("Quests").click());
+  expect(
+    Array.from(container.querySelectorAll("[data-host-description]")).map(
+      (element) => element.textContent,
+    ),
+  ).toEqual(["Swap ETH for USDC", "ETH to USDC"]);
+  expect(text()).toContain("Platform quests");
+  expect(text()).toContain("eligibility, approved actions and funding");
+  expect(text()).toContain("Up to 15 xDG");
+  expect(text()).not.toContain("Available opportunities");
+  expect(text()).not.toContain("Configured maximum");
+  expect(text()).toContain("Quest completed");
 });
 
-it("keeps markup escaped when no rich-text renderer is supplied", async () => {
+it("keeps markup escaped without a rich-text renderer", async () => {
   const data = profile();
   data.opportunities[0]!.description = '<p class="my-2">Stored description</p>';
   await render({ ensName: NAME, lookup: async () => data });
+  await act(async () => button("Quests").click());
   expect(text()).toContain('<p class="my-2">Stored description</p>');
   expect(container.querySelector("p.my-2")).toBeNull();
 });
 
-it("withholds activity until the name resolves to the registered wallet", async () => {
-  const mismatch = profile({ activity: [], transactions: [], completedQuests: [], opportunities: [] });
-  mismatch.identity.association = "mismatch";
-  await render({ ensName: NAME, lookup: async () => mismatch });
+it.each(["mismatch", "unavailable", "unregistered"] as const)(
+  "withholds activity for %s identities",
+  async (association) => {
+    const data = profile();
+    data.identity.association = association;
+    await render({ ensName: NAME, lookup: async () => data });
+    expect(container.querySelector("[role=tablist]")).toBeNull();
+    expect(text()).not.toContain("10 xDG");
+    expect(text()).not.toContain("Uniswap swap");
+  },
+);
 
-  expect(text()).toContain("Verified activity is unavailable until this name resolves to the registered agent wallet.");
-  expect(text()).not.toContain("Reward evidence");
-});
-
-it("distinguishes partial and unavailable evidence", async () => {
+it("does not present unavailable records as zero earnings or zero transactions", async () => {
   await render({
     ensName: NAME,
     lookup: async () =>
-      profile({ earnedXdg: null, evidence: { rewards: "partial", transactions: "unavailable", completions: "none" } }),
+      profile({
+        earnedXdg: null,
+        activity: [],
+        transactions: [],
+        evidence: {
+          rewards: "unavailable",
+          transactions: "unavailable",
+          completions: "none",
+        },
+      }),
   });
-
-  expect(text()).toContain("Credited total unavailable");
-  expect(text()).toContain("Only part of the recorded reward evidence or credited amounts on this page could be verified.");
-  expect(text()).toContain("Recorded evidence on this page is unavailable or could not be verified.");
-  expect(text()).toContain("No activity recorded on this page.");
+  expect(text()).not.toContain("0 xDG");
+  expect(text()).toContain("Verification unavailable");
+  expect(text()).toContain("This does not mean there was no activity");
+  await act(async () => button("Rewards").click());
+  expect(text()).toContain("The total is unavailable");
+  await act(async () => button("Quests").click());
+  expect(text()).toContain("No completed quests recorded yet");
 });
 
-it("reports a failed lookup through the injected notice and retries the same page", async () => {
-  const lookup = jest.fn().mockRejectedValueOnce(new Error("503")).mockResolvedValueOnce(profile());
-  const ErrorNotice = jest.fn(({ error, onRetry }: { error: string; onRetry: () => void }) => (
-    <button onClick={onRetry}>{error}</button>
-  ));
-  await render({ ensName: NAME, lookup, ErrorNotice });
+it("keeps capped or unverified credit separate from the amount recorded onchain", async () => {
+  const data = profile({ earnedXdg: null });
+  data.activity[0]!.creditedRewardXdg = null;
+  data.evidence.rewards = "partial";
+  await render({ ensName: NAME, lookup: async () => data });
+  await act(async () => button("Rewards").click());
+  expect(text()).toContain("Credit not verified");
+  expect(text()).toContain("Recorded onchain10 xDG");
+  expect(text()).toContain("Credited amount not verified");
+  expect(text()).toContain("Partially verified");
+  const link = container.querySelector(
+    'a[href="https://base.easscan.org/attestation/view/0xa"]',
+  )!;
+  expect(link.getAttribute("target")).toBe("_blank");
+  expect(link.getAttribute("rel")).toBe("noreferrer");
+  expect(text()).toContain("View transaction unavailable");
+});
 
-  expect(text()).toContain("Could not look up this ENS agent. Check the name or try again.");
+it("distinguishes no recorded rewards from unavailable rewards", async () => {
+  await render({
+    ensName: NAME,
+    lookup: async () =>
+      profile({
+        earnedXdg: 0,
+        activity: [],
+        evidence: {
+          rewards: "none",
+          transactions: "verified",
+          completions: "verified",
+        },
+      }),
+  });
+  expect(text()).toContain("0 xDG");
+  await act(async () => button("Rewards").click());
+  expect(text()).toContain("No rewards recorded yet");
+  expect(text()).not.toContain("The total is unavailable");
+});
+
+it("supports arrow, home and end keys with labelled tab panels", async () => {
+  await render({ ensName: NAME, lookup: async () => profile() });
+  for (const tab of Array.from(container.querySelectorAll('[role="tab"]'))) {
+    expect(
+      document.getElementById(tab.getAttribute("aria-controls")!),
+    ).not.toBeNull();
+  }
+  const first = container.querySelector<HTMLButtonElement>("[role=tab]")!;
+  await act(async () => {
+    first.focus();
+    first.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+    );
+  });
+  expect(document.activeElement?.textContent).toBe("Rewards");
+  expect(
+    container
+      .querySelector("[role=tabpanel]:not([hidden])")
+      ?.getAttribute("aria-labelledby"),
+  ).toBe(document.activeElement?.id);
+  await act(async () =>
+    document.activeElement!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "End", bubbles: true }),
+    ),
+  );
+  expect(document.activeElement?.textContent).toBe("Details");
+  await act(async () =>
+    document.activeElement!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Home", bubbles: true }),
+    ),
+  );
+  expect(document.activeElement?.textContent).toBe("Transactions");
+});
+
+it("uses the host wallet explorer URL and copies the full address", async () => {
+  const writeText = jest.fn(async () => undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    value: { writeText },
+    configurable: true,
+  });
+  const getAddressUrl = jest.fn(() => "https://example.com/wallet");
+  await render({ ensName: NAME, lookup: async () => profile(), getAddressUrl });
+  expect(getAddressUrl).toHaveBeenCalledWith(profile().identity.wallet, 8453);
+  expect(
+    container.querySelector('a[href="https://example.com/wallet"]'),
+  ).not.toBeNull();
+  await act(async () => button("Copy address").click());
+  expect(writeText).toHaveBeenCalledWith(profile().identity.wallet);
+  expect(text()).toContain("Address copied");
+  writeText.mockRejectedValueOnce(new Error("denied"));
+  await act(async () => button("Copy address").click());
+  expect(text()).toContain("The full address is available in Details");
+});
+
+it("retries a failed lookup through the host notice", async () => {
+  const lookup = jest
+    .fn()
+    .mockRejectedValueOnce(new Error("503"))
+    .mockResolvedValueOnce(profile());
+  const ErrorNotice = ({
+    error,
+    onRetry,
+  }: {
+    error: string;
+    onRetry: () => void;
+  }) => <button onClick={onRetry}>{error}</button>;
+  await render({ ensName: NAME, lookup, ErrorNotice });
   await act(async () => button("Could not look up").click());
   expect(lookup).toHaveBeenLastCalledWith(NAME, 0);
-  expect(text()).toContain("Association: verified");
+  expect(text()).toContain("ENS wallet verified");
 });
 
-it("pages through activity with the next offset", async () => {
-  const lookup = jest.fn(async (_name: string, offset: number) => profile({ nextOffset: offset === 0 ? 20 : null }));
+it("preserves the profile and selected tab during pagination and supports going back", async () => {
+  let resolvePage!: (data: PublicAgentProfile) => void;
+  const lookup = jest
+    .fn()
+    .mockResolvedValueOnce(profile({ nextOffset: 20 }))
+    .mockImplementationOnce(
+      () =>
+        new Promise<PublicAgentProfile>((resolve) => {
+          resolvePage = resolve;
+        }),
+    )
+    .mockResolvedValueOnce(profile({ nextOffset: 20 }));
   await render({ ensName: NAME, lookup });
-
-  await act(async () => button("Next activity page").click());
+  await act(async () => button("Rewards").click());
+  await act(async () => button("Next results").click());
   expect(lookup).toHaveBeenLastCalledWith(NAME, 20);
-  expect(button("Next activity page")).toBeUndefined();
+  expect(text()).toContain("ENS wallet verified");
+  expect(button("Next results").disabled).toBe(true);
+  await act(async () => resolvePage(profile({ nextOffset: null })));
+  expect(
+    container.querySelector("[role=tab][aria-selected=true]")?.textContent,
+  ).toBe("Rewards");
+  expect(text()).toContain("Results page 2");
+  expect(button("Next results").disabled).toBe(true);
+  await act(async () => button("Previous results").click());
+  expect(lookup).toHaveBeenLastCalledWith(NAME, 0);
+  expect(text()).toContain("Results page 1");
 });
 
-it("routes a submitted name through the host and uses its link component", async () => {
-  const Link = ({ href, children }: { href: string; children?: React.ReactNode }) => (
+it("retries the requested offset when a subsequent page fails", async () => {
+  const lookup = jest
+    .fn()
+    .mockResolvedValueOnce(profile({ nextOffset: 20 }))
+    .mockRejectedValueOnce(new Error("503"))
+    .mockResolvedValueOnce(profile());
+  await render({ ensName: NAME, lookup });
+  await act(async () => button("Next results").click());
+  expect(text()).toContain("ENS wallet verified");
+  await act(async () => button("Try again").click());
+  expect(lookup).toHaveBeenLastCalledWith(NAME, 20);
+});
+
+it("routes a trimmed search through the host and uses its navigation link", async () => {
+  const Link = ({
+    href,
+    children,
+  }: {
+    href: string;
+    children?: React.ReactNode;
+  }) => (
     <a data-host-link href={href}>
       {children}
     </a>
   );
   const lookup = jest.fn(async () => profile());
-  const { onSearch } = await render({ lookup, Link, workspaceHref: "/lobby/agents" });
-
+  const { onSearch } = await render({ lookup, Link });
   expect(lookup).not.toHaveBeenCalled();
   const input = container.querySelector("input")!;
   await act(async () => {
-    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-    setValue.call(input, `  ${NAME} `);
+    Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )!.set!.call(input, `  ${NAME} `);
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
   await act(async () => container.querySelector("form")!.requestSubmit());
   expect(onSearch).toHaveBeenCalledWith(NAME);
-  expect(container.querySelector('a[data-host-link][href="/lobby/agents"]')).not.toBeNull();
+  expect(
+    container.querySelector('a[data-host-link][href="/lobby/agents"]')
+      ?.textContent,
+  ).toBe("My agents");
 });
 
-it("ignores a stale response that arrives after a newer lookup", async () => {
+it("ignores stale responses after a different routed name is selected", async () => {
   let resolveFirst!: (value: PublicAgentProfile) => void;
   const lookup = jest
     .fn()
-    .mockReturnValueOnce(new Promise<PublicAgentProfile>((resolve) => (resolveFirst = resolve)))
+    .mockReturnValueOnce(
+      new Promise<PublicAgentProfile>((resolve) => {
+        resolveFirst = resolve;
+      }),
+    )
     .mockResolvedValueOnce(profile());
   await render({ ensName: "first.p2einferno.eth", lookup });
   await render({ ensName: NAME, lookup });
-
   const stale = profile();
   stale.identity.name = "first.p2einferno.eth";
   await act(async () => resolveFirst(stale));

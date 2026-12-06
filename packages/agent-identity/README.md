@@ -127,11 +127,13 @@ export default function AgentExplorerPage() {
 | `Link` | component taking `{ href, className, children }` | plain `<a>` |
 | `ErrorNotice` | component taking `{ error, isRetrying, onRetry }` | minimal notice with a retry button |
 | `Description` | component taking `{ content }`, including null or undefined | escaped plain text; inject the host's sanitized rich-text component to preserve formatting |
+| `getAddressUrl` | `(address, chainId) => string or null` | optional host explorer URL resolver; no wallet link when omitted |
 | `homeHref` / `workspaceHref` | `string` | `"/"` / `"/lobby/agents"` |
 
 - **Lookup helper.** `createAgentLookup({ baseUrl?, fetch? })` calls `GET <baseUrl>/api/agents/lookup?name=<ensName>&offset=<offset>`. On a non-2xx answer it throws `AgentLookupError { status, code }`, where `code` is the response's `error` field, for example `RATE_LIMITED`.
 - **Response type.** `PublicAgentProfile` and its parts are the public response of that endpoint. Building the response stays in the platform.
 - **Styling.** The component uses Tailwind classes. Add `./node_modules/@p2e/agent-identity/dist/**/*.js` to the host's Tailwind `content` so they are generated.
+- **Presentation.** Transactions, Rewards, Quests and Details tabs use responsive layouts and keyboard navigation. Summary values cover only the current results. Platform quests are public configuration, not an eligibility assessment. Reward availability and credited-versus-onchain amounts remain distinct.
 - **Page setup.** Page metadata and app-provider settings belong to the host page.
 
 ## Build and distribution

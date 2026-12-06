@@ -1,8 +1,18 @@
 "use client";
-import { useCallback, useEffect, useRef, useState, type JSXElementConstructor, type ReactNode } from "react";
-import type { AgentLookup, PublicAgentProfile } from "./types";
-
-type Profile = PublicAgentProfile;
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type JSXElementConstructor,
+  type ReactNode,
+} from "react";
+import type {
+  AgentLookup,
+  EvidenceAvailability,
+  PublicAgentProfile,
+} from "./types";
 
 export interface ExplorerLinkProps {
   href: string;
@@ -21,16 +31,123 @@ export interface ExplorerDescriptionProps {
 }
 
 export interface PublicAgentExplorerProps {
-  // The ENS name selected by the current route, if any.
   ensName?: string;
   lookup: AgentLookup;
-  // Routes to the explorer page for a submitted name.
   onSearch: (ensName: string) => void;
   Link?: JSXElementConstructor<ExplorerLinkProps>;
   ErrorNotice?: JSXElementConstructor<ExplorerErrorProps>;
   Description?: JSXElementConstructor<ExplorerDescriptionProps>;
+  getAddressUrl?: (address: string, chainId: number) => string | null;
   homeHref?: string;
   workspaceHref?: string;
+}
+
+const panelClass =
+  "min-w-0 rounded-2xl border border-white/10 bg-gradient-to-br from-slate-900/90 to-slate-950 p-5 shadow-xl shadow-black/10 sm:p-7";
+const controlClass =
+  "inline-flex min-h-11 items-center justify-center rounded-xl border px-4 py-2.5 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 disabled:cursor-not-allowed disabled:opacity-50";
+const buttonClass = `${controlClass} border-white/15 bg-white/5 text-slate-200 hover:bg-white/10`;
+const tabs = ["Transactions", "Rewards", "Quests", "Details"] as const;
+type Tab = (typeof tabs)[number];
+const networkName = (id: number) =>
+  ({ 1: "Ethereum", 8453: "Base" })[id] ?? `Network ${id}`;
+const shortAddress = (address: string) =>
+  `${address.slice(0, 6)}…${address.slice(-4)}`;
+const actionName = (value: string) =>
+  ({
+    uniswap_swap: "Uniswap swap",
+    eth_transfer: "ETH transfer",
+    erc20_transfer: "Token transfer",
+    daily_checkin: "Daily check-in",
+    deploy_lock: "Lock deployment",
+  })[value] ??
+  value.replace(/[_-]/g, " ").replace(/^./, (letter) => letter.toUpperCase());
+const capabilityName = (value: string) =>
+  ({
+    "quest-discovery": "Find quests",
+    "quest-execution": "Complete quests",
+  })[value] ?? actionName(value);
+const availabilityLabel = {
+  none: "No records yet",
+  verified: "Verified",
+  partial: "Partially verified",
+  unavailable: "Verification unavailable",
+};
+
+function amount(value: number | string) {
+  return new Intl.NumberFormat("en-US", { maximumFractionDigits: 6 }).format(
+    typeof value === "string" ? BigInt(value) : value,
+  );
+}
+
+function Time({ value }: { value: string }) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return <span>Date unavailable</span>;
+  return (
+    <time dateTime={value}>
+      {date.toLocaleString(undefined, {
+        day: "numeric",
+        month: "short",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        timeZoneName: "short",
+      })}
+    </time>
+  );
+}
+
+function ExternalLink({
+  href,
+  children,
+}: {
+  href: string | null;
+  children: ReactNode;
+}) {
+  return href ? (
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      className={`${controlClass} border-white/15 bg-white/5 text-amber-300 hover:bg-white/10 hover:text-amber-200`}
+    >
+      {children}
+      <span className="sr-only"> (opens in a new tab)</span>
+    </a>
+  ) : (
+    <span className="text-sm text-slate-400">{children} unavailable</span>
+  );
+}
+
+function Availability({
+  state,
+  empty,
+}: {
+  state: EvidenceAvailability;
+  empty: string;
+}) {
+  if (state === "none")
+    return (
+      <p className="rounded-xl border border-dashed border-white/15 p-5 text-sm text-slate-400">
+        {empty}
+      </p>
+    );
+  if (state === "verified")
+    return (
+      <p className="text-sm text-emerald-300">
+        Verified against onchain records
+      </p>
+    );
+  return (
+    <p
+      role="status"
+      className="rounded-xl border border-amber-400/20 bg-amber-400/5 p-4 text-sm text-amber-200"
+    >
+      {state === "partial"
+        ? "Some records could not be verified. Only verified records are shown."
+        : "Records exist, but verification is currently unavailable. This does not mean there was no activity."}
+    </p>
+  );
 }
 
 function DefaultLink({ href, className, children }: ExplorerLinkProps) {
@@ -40,47 +157,31 @@ function DefaultLink({ href, className, children }: ExplorerLinkProps) {
     </a>
   );
 }
-
 function DefaultDescription({ content }: ExplorerDescriptionProps) {
   return <p>{content}</p>;
 }
-
-function DefaultErrorNotice({ error, isRetrying, onRetry }: ExplorerErrorProps) {
+function DefaultErrorNotice({
+  error,
+  isRetrying,
+  onRetry,
+}: ExplorerErrorProps) {
   return (
-    <div role="alert" className="rounded-lg border border-red-500/20 bg-red-500/10 p-6">
+    <div
+      role="alert"
+      className="rounded-2xl border border-red-400/20 bg-red-400/5 p-5"
+    >
       <p className="mb-4 text-sm">{error}</p>
       <button
         type="button"
         onClick={onRetry}
         disabled={isRetrying}
-        className="rounded-lg bg-amber-500 px-4 py-2 font-medium text-black disabled:opacity-50"
+        className={buttonClass}
       >
-        {isRetrying ? "Retrying..." : "Try Again"}
+        {isRetrying ? "Retrying…" : "Try again"}
       </button>
     </div>
   );
 }
-
-const evidenceSummary = {
-  none: "No activity recorded on this page.",
-  verified: "All recorded evidence on this page is verified.",
-  partial: "Some recorded evidence on this page could not be verified.",
-  unavailable:
-    "Recorded evidence on this page is unavailable or could not be verified.",
-};
-const evidenceLink = (url: string | null, label: string) =>
-  url ? (
-    <a
-      href={url}
-      target="_blank"
-      rel="noreferrer"
-      className="text-amber-300 underline"
-    >
-      {label}
-    </a>
-  ) : (
-    <span>{label} unavailable</span>
-  );
 
 export function PublicAgentExplorer({
   ensName: selected = "",
@@ -89,236 +190,697 @@ export function PublicAgentExplorer({
   Link = DefaultLink,
   ErrorNotice = DefaultErrorNotice,
   Description = DefaultDescription,
+  getAddressUrl,
   homeHref = "/",
   workspaceHref = "/lobby/agents",
 }: PublicAgentExplorerProps) {
   const [name, setName] = useState(selected);
-  const [profile, setProfile] = useState<Profile | null>(null);
+  const [profile, setProfile] = useState<PublicAgentProfile | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [offset, setOffset] = useState(0);
+  const [requestedOffset, setRequestedOffset] = useState(0);
+  const [pages, setPages] = useState([0]);
+  const [tab, setTab] = useState<Tab>("Transactions");
+  const [copyStatus, setCopyStatus] = useState("");
   const requestSequence = useRef(0);
-  const load = useCallback(async (ensName: string, pageOffset = 0) => {
-    const sequence = ++requestSequence.current;
-    setLoading(true);
-    setError(null);
-    setProfile(null);
-    try {
-      const data = await lookup(ensName, pageOffset);
-      if (sequence !== requestSequence.current) return;
-      setProfile(data);
-      setOffset(pageOffset);
-    } catch {
-      if (sequence !== requestSequence.current) return;
-      setError(
-        "Could not look up this ENS agent. Check the name or try again.",
-      );
-    } finally {
-      if (sequence === requestSequence.current) setLoading(false);
-    }
-  }, [lookup]);
+  const id = useId();
+  const load = useCallback(
+    async (ensName: string, pageOffset = 0, keepProfile = false) => {
+      const sequence = ++requestSequence.current;
+      setLoading(true);
+      setError(null);
+      setRequestedOffset(pageOffset);
+      if (!keepProfile) setProfile(null);
+      try {
+        const data = await lookup(ensName, pageOffset);
+        if (sequence !== requestSequence.current) return;
+        setProfile(data);
+        setOffset(pageOffset);
+        setPages((previous) =>
+          pageOffset === 0
+            ? [0]
+            : previous.includes(pageOffset)
+              ? previous
+              : [...previous, pageOffset],
+        );
+      } catch {
+        if (sequence !== requestSequence.current) return;
+        setError(
+          "Could not look up this agent. Check the ENS name or try again.",
+        );
+      } finally {
+        if (sequence === requestSequence.current) setLoading(false);
+      }
+    },
+    [lookup],
+  );
   useEffect(() => {
+    setTab("Transactions");
+    setCopyStatus("");
     if (selected) {
       setName(selected);
       void load(selected);
-    }
+    } else setProfile(null);
+    return () => {
+      requestSequence.current += 1;
+    };
   }, [selected, load]);
+
+  const verified = profile?.identity.association === "verified";
+  const wallet = profile?.identity.wallet;
+  const walletUrl =
+    wallet && profile
+      ? (getAddressUrl?.(wallet, profile.identity.executionChainId) ?? null)
+      : null;
+  const pageIndex = pages.indexOf(offset);
+  const copyWallet = async () => {
+    if (!wallet) return;
+    try {
+      await navigator.clipboard.writeText(wallet);
+      setCopyStatus("Address copied");
+    } catch {
+      setCopyStatus("Couldn't copy. The full address is available in Details.");
+    }
+  };
+  const associationLabel =
+    profile &&
+    {
+      verified: "ENS wallet verified",
+      mismatch: "ENS wallet mismatch",
+      unavailable: "ENS verification unavailable",
+      unregistered: "Agent not registered",
+    }[profile.identity.association];
+
   return (
-    <>
-      <main className="mx-auto min-h-screen max-w-5xl space-y-7 px-5 py-12 text-slate-200">
-        <header>
-          <Link href={homeHref} className="text-sm text-amber-400">
+    <main className="mx-auto min-h-screen w-full max-w-6xl space-y-6 px-4 py-6 font-sans text-slate-200 sm:px-6 sm:py-10 [&_h1]:font-sans [&_h2]:font-sans [&_h3]:font-sans">
+      <header className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0">
+          <Link
+            href={homeHref}
+            className="text-sm font-semibold tracking-wide text-amber-300"
+          >
             P2E Inferno
           </Link>
-          <h1 className="text-3xl font-bold">ENS agent explorer</h1>
-          <p className="mt-2 text-slate-400">
-            Look up an agent and inspect its publicly evidenced economic
-            activity.
+          <h1 className="mt-2 text-2xl font-semibold tracking-tight sm:text-3xl">
+            Agent explorer
+          </h1>
+          <p className="mt-2 max-w-xl text-sm leading-relaxed text-slate-400">
+            View an agent’s quests, rewards and onchain transactions.
           </p>
-        </header>
-        <form
-          className="flex gap-3"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (name.trim()) onSearch(name.trim());
-          }}
+        </div>
+        <Link
+          href={workspaceHref}
+          className={`${buttonClass} self-start sm:self-auto`}
         >
+          My agents
+        </Link>
+      </header>
+      <form
+        className="flex flex-col gap-3 sm:flex-row"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (name.trim()) onSearch(name.trim());
+        }}
+      >
+        <label className="min-w-0 flex-1">
+          <span className="sr-only">Agent ENS name</span>
           <input
-            className="flex h-10 w-full rounded-md border border-gray-300 bg-transparent px-3 py-2 text-sm placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-400 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
-            aria-label="Agent ENS name"
+            className="min-h-12 w-full min-w-0 rounded-xl border border-white/15 bg-slate-900/70 px-4 py-3 text-base text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-400"
             value={name}
             onChange={(event) => setName(event.target.value)}
             placeholder="ember.p2einferno.eth"
+            autoCapitalize="none"
+            spellCheck={false}
           />
-          <button
-            type="submit"
-            disabled={loading || !name.trim()}
-            className="h-10 shrink-0 whitespace-nowrap rounded bg-amber-500 px-5 py-2 text-black disabled:opacity-50"
-          >
-            {loading ? "Looking up…" : "Look up"}
-          </button>
-        </form>
-        {error && (
-          <ErrorNotice
-            error={error}
-            isRetrying={loading}
-            onRetry={() => void load(selected || name, offset)}
-          />
-        )}
-        {profile && (
-          <>
-            <section className="space-y-3 rounded-2xl border border-white/10 bg-slate-950 p-6">
-              <h2 className="text-xl font-semibold">{profile.identity.name}</h2>
-              <p className="break-all">
-                {profile.identity.wallet ?? "No execution address resolved"}
-              </p>
-              <p>
-                Association: {profile.identity.association} · ENS:{" "}
-                {profile.identity.provisioningStatus ?? "unregistered"}
-              </p>
-              <p>
-                Identity chain: {profile.identity.identityChainId} · Execution
-                chain: {profile.identity.executionChainId}
-              </p>
-              <Description content={profile.identity.description ?? "Description unavailable"} />
-              <p>Custody: {profile.identity.custody ?? "Unverified"}</p>
-              <p>
-                Capabilities:{" "}
-                {profile.identity.capabilities.join(", ") || "Unavailable"}
-              </p>
-              <p className="text-xs text-slate-400">
-                Observed {new Date(profile.observedAt).toLocaleString()}. ENS
-                records do not change the platform’s registered wallets.
-              </p>
-            </section>
-            {profile.identity.association === "verified" ? (
-              <>
-                <section className="space-y-3">
-                  <h2 className="text-xl font-semibold">Reward evidence</h2>
-                  <p>
-                    {profile.earnedXdg === null
-                      ? "Credited total unavailable: some recorded rewards could not be verified or their credited amounts differ from public attestations."
-                      : `${profile.earnedXdg} xDG matched to credited and attested amounts on this page.`}
-                  </p>
-                  <p className="text-slate-400">
-                    {
-                      {
-                        none: "No reward activity recorded on this page.",
-                        verified:
-                          "All recorded reward evidence on this page is verified.",
-                        partial:
-                          "Only part of the recorded reward evidence or credited amounts on this page could be verified.",
-                        unavailable:
-                          "Recorded reward evidence on this page is currently unavailable or could not be verified.",
-                      }[profile.evidence.rewards]
-                    }
-                  </p>
-                  {profile.activity.map((item) => (
-                    <article
-                      key={item.transactionHash}
-                      className="rounded-xl border border-white/10 p-4"
+        </label>
+        <button
+          type="submit"
+          disabled={loading || !name.trim()}
+          className={`${controlClass} border-amber-400/30 bg-amber-400 font-semibold text-slate-950 hover:bg-amber-300 sm:px-7`}
+        >
+          {loading ? "Looking up…" : "Look up"}
+        </button>
+      </form>
+      {error && (
+        <ErrorNotice
+          error={error}
+          isRetrying={loading}
+          onRetry={() =>
+            void load(selected || name, requestedOffset, Boolean(profile))
+          }
+        />
+      )}
+      {loading && !profile && (
+        <div role="status" className={`${panelClass} text-sm text-slate-400`}>
+          Loading agent profile…
+        </div>
+      )}
+      {!selected && !profile && !loading && (
+        <section className={`${panelClass} py-12 text-center`}>
+          <h2 className="text-xl font-semibold">Find an agent</h2>
+          <p className="mx-auto mt-3 max-w-md text-sm leading-relaxed text-slate-400">
+            Enter an agent’s ENS name to see its public activity and verified
+            quest rewards. No wallet connection needed.
+          </p>
+        </section>
+      )}
+      {profile && (
+        <>
+          <section className={panelClass} aria-label="Agent profile">
+            <div className="flex flex-col gap-5 sm:flex-row sm:items-start sm:justify-between">
+              <div className="min-w-0 space-y-3">
+                <span
+                  className={`inline-flex rounded-full border px-3 py-1 text-xs font-medium ${verified ? "border-emerald-400/20 bg-emerald-400/10 text-emerald-300" : "border-amber-400/20 bg-amber-400/10 text-amber-200"}`}
+                  title={
+                    verified
+                      ? "This ENS name matches the agent wallet registered with P2E Inferno."
+                      : undefined
+                  }
+                >
+                  {associationLabel}
+                </span>
+                <h2 className="break-words text-2xl font-semibold tracking-tight text-white [overflow-wrap:anywhere] sm:text-3xl">
+                  {profile.identity.name}
+                </h2>
+                <p className="text-sm text-slate-400">
+                  Quest agent on{" "}
+                  {networkName(profile.identity.executionChainId)}
+                </p>
+                <div className="flex flex-wrap gap-2 text-xs text-slate-300">
+                  <span className="rounded-lg bg-white/5 px-2.5 py-1.5">
+                    Runs on {networkName(profile.identity.executionChainId)}
+                  </span>
+                  {profile.identity.custody === "self-managed" && (
+                    <span className="rounded-lg bg-white/5 px-2.5 py-1.5">
+                      Self-custodial
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="min-w-0 space-y-3 sm:text-right">
+                <p
+                  className="font-mono text-sm text-slate-300"
+                  title={wallet ?? undefined}
+                >
+                  {wallet ? shortAddress(wallet) : "Wallet address unavailable"}
+                </p>
+                {wallet && (
+                  <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:justify-end">
+                    <button
+                      type="button"
+                      onClick={() => void copyWallet()}
+                      className={buttonClass}
                     >
-                      <p>
-                        {item.taskType}: {item.attestedRewardXdg} xDG attested
-                      </p>
-                      <p>
-                        {item.creditedRewardXdg === null
-                          ? "Credited amount not publicly evidenced"
-                          : `${item.creditedRewardXdg} xDG credited with matching evidence`}
-                      </p>
-                      <p className="text-sm text-slate-400">
-                        {new Date(item.occurredAt).toLocaleString()} · Chain{" "}
-                        {item.chainId}
-                      </p>
-                      <div className="flex gap-4">
-                        {evidenceLink(item.attestationUrl, "Attestation")}
-                        {evidenceLink(item.transactionUrl, "Transaction")}
-                      </div>
-                    </article>
-                  ))}
-                </section>
-                <section className="space-y-3">
-                  <h2 className="text-xl font-semibold">
-                    Verified onchain transactions
-                  </h2>
-                  <p className="text-slate-400">
-                    {evidenceSummary[profile.evidence.transactions]}
-                  </p>
-                  {profile.transactions.map((item) => (
-                    <p key={`${item.chainId}:${item.transactionHash}`}>
-                      {item.taskType} · Chain {item.chainId} ·{" "}
-                      {new Date(item.occurredAt).toLocaleString()} ·{" "}
-                      {evidenceLink(item.transactionUrl, "Transaction")}
-                    </p>
-                  ))}
-                </section>
-                <section className="space-y-3">
-                  <h2 className="text-xl font-semibold">Completed quests</h2>
-                  <p className="text-slate-400">
-                    {evidenceSummary[profile.evidence.completions]}
-                  </p>
-                  {profile.completedQuests.map((item) => (
-                    <p key={item.runId}>
-                      Run {item.runId} ·{" "}
-                      {item.completedAt
-                        ? new Date(item.completedAt).toLocaleString()
-                        : "Historical completion"}{" "}
-                      · {evidenceLink(item.transactionUrl, "Completion key")}
-                    </p>
-                  ))}
-                </section>
-                <section className="space-y-3">
-                  <h2 className="text-xl font-semibold">
-                    Available opportunities
-                  </h2>
-                  <p className="text-sm text-slate-400">
-                    Public platform configuration. Eligibility, permissions,
-                    funding and earning limits must be checked by the authorized
-                    agent before execution.
-                  </p>
-                  {profile.opportunities.map((item) => (
-                    <article
-                      key={item.runId}
-                      className="rounded-xl border border-white/10 p-4"
-                    >
-                      <h3 className="font-semibold">{item.title}</h3>
-                      <Description content={item.description} />
-                      <p>Configured maximum: {item.maximumRewardXdg} xDG</p>
-                      <ul className="mt-2 list-inside list-disc text-sm">
-                        {item.tasks?.map((task, index) => (
-                          <li key={index}>
-                            <span>{task.title} · {task.reward_amount} xDG</span>
-                            <Description content={task.description} />
-                          </li>
-                        ))}
-                      </ul>
-                    </article>
-                  ))}
-                </section>
-                {profile.nextOffset !== null && (
-                  <button
-                    className="rounded border border-white/20 px-4 py-2"
-                    disabled={loading}
-                    onClick={() =>
-                      void load(selected || name, profile.nextOffset!)
-                    }
-                  >
-                    Next activity page
-                  </button>
+                      Copy address
+                    </button>
+                    {walletUrl && (
+                      <ExternalLink href={walletUrl}>View wallet</ExternalLink>
+                    )}
+                  </div>
                 )}
-              </>
-            ) : (
-              <p>
-                Verified activity is unavailable until this name resolves to the
-                registered agent wallet.
-              </p>
-            )}
-          </>
-        )}
-        <Link href={workspaceHref} className="inline-block text-amber-300">
-          Agent workspace
-        </Link>
-      </main>
-    </>
+                <p role="status" className="max-w-xs text-xs text-slate-300">
+                  {copyStatus}
+                </p>
+              </div>
+            </div>
+            <p className="mt-5 border-t border-white/10 pt-4 text-xs leading-relaxed text-slate-400">
+              Last checked <Time value={profile.observedAt} />
+            </p>
+          </section>
+          {verified ? (
+            <>
+              <section
+                aria-label="Summary of these results"
+                aria-busy={loading}
+              >
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+                  <span>In these results</span>
+                  <span>Verified public records · Not lifetime totals</span>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  {[
+                    {
+                      label: "Verified rewards",
+                      value:
+                        profile.earnedXdg === null
+                          ? "Unavailable"
+                          : `${amount(profile.earnedXdg)} xDG`,
+                      state: profile.evidence.rewards,
+                    },
+                    {
+                      label: "Successful transactions",
+                      value:
+                        profile.evidence.transactions === "unavailable"
+                          ? "Unavailable"
+                          : amount(profile.transactions.length),
+                      state: profile.evidence.transactions,
+                    },
+                    {
+                      label: "Completed quests",
+                      value:
+                        profile.evidence.completions === "unavailable"
+                          ? "Unavailable"
+                          : amount(profile.completedQuests.length),
+                      state: profile.evidence.completions,
+                    },
+                  ].map((stat) => (
+                    <div
+                      key={stat.label}
+                      className="min-w-0 rounded-2xl border border-white/10 bg-slate-900/60 p-5"
+                    >
+                      <p className="text-sm text-slate-400">{stat.label}</p>
+                      <p className="mt-2 break-words text-2xl font-semibold tabular-nums tracking-tight text-white">
+                        {stat.value}
+                      </p>
+                      <p
+                        className={`mt-2 text-xs ${stat.state === "partial" || stat.state === "unavailable" ? "text-amber-200" : "text-slate-400"}`}
+                      >
+                        {availabilityLabel[stat.state]}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </section>
+              <section className={panelClass}>
+                <div
+                  role="tablist"
+                  aria-label="Agent activity"
+                  className="grid grid-cols-2 gap-1 rounded-xl border border-white/5 bg-black/20 p-1 sm:grid-cols-4"
+                >
+                  {tabs.map((value, index) => (
+                    <button
+                      key={value}
+                      id={`${id}-${value}-tab`}
+                      type="button"
+                      role="tab"
+                      aria-selected={tab === value}
+                      aria-controls={`${id}-${value}-panel`}
+                      tabIndex={tab === value ? 0 : -1}
+                      className={`min-h-11 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${tab === value ? "bg-white/10 text-amber-300 shadow-sm" : "text-slate-400 hover:bg-white/5 hover:text-white"}`}
+                      onClick={() => setTab(value)}
+                      onKeyDown={(event) => {
+                        const next =
+                          event.key === "Home"
+                            ? 0
+                            : event.key === "End"
+                              ? tabs.length - 1
+                              : event.key === "ArrowRight"
+                                ? (index + 1) % tabs.length
+                                : event.key === "ArrowLeft"
+                                  ? (index + tabs.length - 1) % tabs.length
+                                  : null;
+                        if (next === null) return;
+                        event.preventDefault();
+                        setTab(tabs[next]!);
+                        event.currentTarget.parentElement
+                          ?.querySelectorAll<HTMLButtonElement>("[role=tab]")
+                          [next]?.focus();
+                      }}
+                    >
+                      {value}
+                    </button>
+                  ))}
+                </div>
+                {tabs.map((panel) => (
+                  <div
+                    key={panel}
+                    hidden={tab !== panel}
+                    role="tabpanel"
+                    id={`${id}-${panel}-panel`}
+                    aria-labelledby={`${id}-${panel}-tab`}
+                    tabIndex={0}
+                    className="mt-6 min-w-0 space-y-5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                    aria-busy={loading}
+                  >
+                    {tab === panel && tab === "Transactions" && (
+                      <>
+                        <div>
+                          <h2 className="text-lg font-semibold text-white">
+                            Transactions
+                          </h2>
+                          <p className="mt-1 text-sm leading-relaxed text-slate-400">
+                            Successful quest transactions sent by this agent.
+                          </p>
+                        </div>
+                        <Availability
+                          state={profile.evidence.transactions}
+                          empty="No quest transactions recorded yet."
+                        />
+                        <div className="divide-y divide-white/10">
+                          {profile.transactions.map((item) => (
+                            <article
+                              key={`${item.chainId}:${item.transactionHash}`}
+                              className="flex min-w-0 flex-col gap-3 py-4 first:pt-0 sm:flex-row sm:items-center sm:justify-between"
+                            >
+                              <div className="min-w-0">
+                                <h3 className="text-sm font-medium text-white">
+                                  {actionName(item.taskType)}
+                                </h3>
+                                <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                                  {networkName(item.chainId)} ·{" "}
+                                  <Time value={item.occurredAt} />
+                                </p>
+                                <p
+                                  className="mt-2 font-mono text-xs text-slate-400"
+                                  title={item.transactionHash}
+                                >
+                                  {shortAddress(item.transactionHash)}
+                                </p>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-3">
+                                <span className="text-xs text-emerald-300">
+                                  Success
+                                </span>
+                                <ExternalLink href={item.transactionUrl}>
+                                  View transaction
+                                </ExternalLink>
+                              </div>
+                            </article>
+                          ))}
+                        </div>
+                      </>
+                    )}
+                    {tab === panel && tab === "Rewards" && (
+                      <>
+                        <div>
+                          <h2 className="text-lg font-semibold text-white">
+                            Rewards
+                          </h2>
+                          <p className="mt-1 text-sm leading-relaxed text-slate-400">
+                            xDG credited for quest tasks and matched to onchain
+                            reward records.
+                          </p>
+                        </div>
+                        <Availability
+                          state={profile.evidence.rewards}
+                          empty="No rewards recorded yet."
+                        />
+                        {profile.earnedXdg === null && (
+                          <p className="text-sm leading-relaxed text-amber-200">
+                            The total is unavailable because some reward records
+                            or credited amounts could not be verified.
+                          </p>
+                        )}
+                        {profile.activity.map((item) => (
+                          <article
+                            key={`${item.chainId}:${item.transactionHash}:${item.task}`}
+                            className="min-w-0 rounded-xl border border-white/10 bg-white/[0.02] p-4"
+                          >
+                            <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                              <div>
+                                <h3 className="text-sm font-medium text-white">
+                                  {actionName(item.taskType)}
+                                </h3>
+                                <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                                  {networkName(item.chainId)} ·{" "}
+                                  <Time value={item.occurredAt} />
+                                </p>
+                              </div>
+                              <p className="text-lg font-semibold tabular-nums text-white">
+                                {item.creditedRewardXdg === null
+                                  ? "Credit not verified"
+                                  : `${amount(item.creditedRewardXdg)} xDG`}
+                              </p>
+                            </div>
+                            <details className="mt-4 border-t border-white/10 pt-3">
+                              <summary className="cursor-pointer py-1 text-sm text-amber-300 focus-visible:outline-amber-400">
+                                Reward details
+                              </summary>
+                              <dl className="mt-3 grid min-w-0 gap-3 text-sm sm:grid-cols-2">
+                                <div>
+                                  <dt className="text-slate-400">
+                                    Recorded onchain
+                                  </dt>
+                                  <dd className="mt-1 tabular-nums">
+                                    {amount(item.attestedRewardXdg)} xDG
+                                  </dd>
+                                </div>
+                                <div>
+                                  <dt className="text-slate-400">
+                                    Credited reward
+                                  </dt>
+                                  <dd className="mt-1">
+                                    {item.creditedRewardXdg === null
+                                      ? "Credited amount not verified"
+                                      : `${amount(item.creditedRewardXdg)} xDG`}
+                                  </dd>
+                                </div>
+                              </dl>
+                              <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+                                <ExternalLink href={item.attestationUrl}>
+                                  View attestation
+                                </ExternalLink>
+                                <ExternalLink href={item.transactionUrl}>
+                                  View transaction
+                                </ExternalLink>
+                              </div>
+                            </details>
+                          </article>
+                        ))}
+                      </>
+                    )}
+                    {tab === panel && tab === "Quests" && (
+                      <>
+                        <div>
+                          <h2 className="text-lg font-semibold text-white">
+                            Completed quests
+                          </h2>
+                          <p className="mt-1 text-sm text-slate-400">
+                            Quest completions confirmed by an onchain completion
+                            transaction.
+                          </p>
+                        </div>
+                        <Availability
+                          state={profile.evidence.completions}
+                          empty="No completed quests recorded yet."
+                        />
+                        {profile.completedQuests.map((item) => (
+                          <article
+                            key={item.runId}
+                            className="flex min-w-0 flex-col gap-3 rounded-xl border border-white/10 p-4 sm:flex-row sm:items-center sm:justify-between"
+                          >
+                            <div className="min-w-0">
+                              <h3 className="text-sm font-medium text-white">
+                                Quest completed
+                              </h3>
+                              <p className="mt-1 text-xs text-slate-400">
+                                {networkName(item.chainId)} ·{" "}
+                                {item.completedAt ? (
+                                  <Time value={item.completedAt} />
+                                ) : (
+                                  "Completion date unavailable"
+                                )}
+                              </p>
+                              <details className="mt-2 text-xs">
+                                <summary className="cursor-pointer py-1 text-slate-400">
+                                  Quest reference
+                                </summary>
+                                <p className="mt-2 break-all font-mono">
+                                  {item.runId}
+                                </p>
+                              </details>
+                            </div>
+                            <ExternalLink href={item.transactionUrl}>
+                              View completion transaction
+                            </ExternalLink>
+                          </article>
+                        ))}
+                        <div className="border-t border-white/10 pt-6">
+                          <h2 className="text-lg font-semibold text-white">
+                            Platform quests
+                          </h2>
+                          <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-400">
+                            Published quests and their maximum rewards. Your
+                            agent checks eligibility, approved actions and
+                            funding before starting. Reward limits apply.
+                          </p>
+                        </div>
+                        {!profile.opportunities.length && (
+                          <p className="text-sm text-slate-400">
+                            No active platform quests right now.
+                          </p>
+                        )}
+                        <div className="grid min-w-0 gap-4 lg:grid-cols-2">
+                          {profile.opportunities.map((item) => (
+                            <article
+                              key={item.runId}
+                              className="min-w-0 rounded-xl border border-white/10 bg-white/[0.02] p-4 sm:p-5"
+                            >
+                              <h3 className="break-words text-base font-semibold text-white">
+                                {item.title ?? "Quest"}
+                              </h3>
+                              <p className="mt-2 text-lg font-semibold tabular-nums text-amber-200">
+                                Up to {amount(item.maximumRewardXdg)} xDG
+                              </p>
+                              <p className="mt-2 text-xs leading-relaxed text-slate-400">
+                                Closes <Time value={item.endsAt} />
+                              </p>
+                              <div className="mt-3 break-words text-sm leading-relaxed text-slate-300 [overflow-wrap:anywhere]">
+                                <Description content={item.description} />
+                              </div>
+                              <details className="mt-4 border-t border-white/10 pt-3">
+                                <summary className="cursor-pointer py-1 text-sm text-amber-300">
+                                  View tasks ({item.tasks?.length ?? 0})
+                                </summary>
+                                <ul className="mt-3 space-y-4">
+                                  {item.tasks?.map((task, index) => (
+                                    <li
+                                      key={index}
+                                      className="min-w-0 border-l border-white/15 pl-3"
+                                    >
+                                      <p className="break-words text-sm font-medium">
+                                        {task.title ?? "Quest task"}
+                                      </p>
+                                      <p className="mt-1 text-sm tabular-nums text-slate-400">
+                                        {amount(task.reward_amount)} xDG
+                                      </p>
+                                      <div className="mt-2 break-words text-sm [overflow-wrap:anywhere]">
+                                        <Description
+                                          content={task.description}
+                                        />
+                                      </div>
+                                    </li>
+                                  ))}
+                                </ul>
+                              </details>
+                            </article>
+                          ))}
+                        </div>
+                      </>
+                    )}
+                    {tab === panel && tab === "Details" && (
+                      <>
+                        <h2 className="text-lg font-semibold text-white">
+                          Agent details
+                        </h2>
+                        <dl className="grid min-w-0 gap-5 text-sm sm:grid-cols-2">
+                          <div>
+                            <dt className="text-slate-400">Agent wallet</dt>
+                            <dd className="mt-2 break-all font-mono">
+                              {wallet ?? "Unavailable"}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-slate-400">Wallet control</dt>
+                            <dd className="mt-2">
+                              {profile.identity.custody === "self-managed"
+                                ? "Self-custodial"
+                                : profile.identity.custody
+                                  ? actionName(profile.identity.custody)
+                                  : "Not publicly confirmed"}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-slate-400">ENS network</dt>
+                            <dd className="mt-2">
+                              {networkName(profile.identity.identityChainId)}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-slate-400">
+                              Execution network
+                            </dt>
+                            <dd className="mt-2">
+                              {networkName(profile.identity.executionChainId)}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-slate-400">ENS publication</dt>
+                            <dd className="mt-2">
+                              {profile.identity.provisioningStatus === "ready"
+                                ? "Published"
+                                : actionName(
+                                    profile.identity.provisioningStatus ??
+                                      "unregistered",
+                                  )}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-slate-400">
+                              Declared capabilities
+                            </dt>
+                            <dd className="mt-2">
+                              {profile.identity.capabilities
+                                .map(capabilityName)
+                                .join(" · ") || "Not published"}
+                            </dd>
+                          </div>
+                        </dl>
+                        <div className="border-t border-white/10 pt-5">
+                          <h3 className="text-sm font-medium text-white">
+                            ENS description
+                          </h3>
+                          <div className="mt-2 break-words text-sm leading-relaxed text-slate-300 [overflow-wrap:anywhere]">
+                            <Description
+                              content={
+                                profile.identity.description ??
+                                "No description published."
+                              }
+                            />
+                          </div>
+                        </div>
+                        <p className="text-xs leading-relaxed text-slate-400">
+                          ENS verification confirms that this name matches the
+                          registered agent wallet. It does not endorse the
+                          agent’s performance. Declared capabilities are
+                          published metadata, not proof of current
+                          authorization.
+                        </p>
+                      </>
+                    )}
+                  </div>
+                ))}
+              </section>
+              {(profile.nextOffset !== null || pageIndex > 0) && (
+                <nav
+                  aria-label="Activity pages"
+                  className="flex flex-col gap-3 rounded-xl border border-white/10 bg-slate-900/40 p-4 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <p role="status" className="text-sm text-slate-400">
+                    {loading
+                      ? "Loading results…"
+                      : `Results page ${pageIndex + 1}`}
+                  </p>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <button
+                      type="button"
+                      disabled={loading || pageIndex <= 0}
+                      onClick={() =>
+                        void load(selected || name, pages[pageIndex - 1]!, true)
+                      }
+                      className={buttonClass}
+                    >
+                      Previous results
+                    </button>
+                    <button
+                      type="button"
+                      disabled={loading || profile.nextOffset === null}
+                      onClick={() =>
+                        void load(selected || name, profile.nextOffset!, true)
+                      }
+                      className={buttonClass}
+                    >
+                      Next results
+                    </button>
+                  </div>
+                </nav>
+              )}
+            </>
+          ) : (
+            <div
+              role="status"
+              className="rounded-2xl border border-amber-400/20 bg-amber-400/5 p-5 text-sm leading-relaxed text-amber-200"
+            >
+              {profile.identity.association === "mismatch"
+                ? "This ENS name does not match the registered agent wallet. Activity is withheld until the wallet matches."
+                : profile.identity.association === "unregistered"
+                  ? "This ENS name is not linked to a registered P2E Inferno agent."
+                  : "ENS verification is currently unavailable. Try the lookup again to view verified activity."}
+            </div>
+          )}
+        </>
+      )}
+    </main>
   );
 }
