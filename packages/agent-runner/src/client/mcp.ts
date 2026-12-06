@@ -1,6 +1,9 @@
 import { randomUUID } from "crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {
+  StreamableHTTPClientTransport,
+  StreamableHTTPError,
+} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { AgentPaymentError, AgentSessionError, type AgentSession } from "../session";
 import { GATEWAY_REDIRECTED } from "../timeouts";
@@ -67,6 +70,18 @@ export function createMcpFetch(
   };
 }
 
+// The SDK keeps the HTTP status in StreamableHTTPError.code and the response body in its message.
+function httpFailure(error: unknown, message: string): { status: number; body: string } | null {
+  if (error instanceof StreamableHTTPError && error.code !== undefined && error.code > 0) {
+    return {
+      status: error.code,
+      body: message.replace(/^Streamable HTTP error: (Error POSTing to endpoint: )?/, ""),
+    };
+  }
+  const legacy = /HTTP (\d{3})\)?:?\s*([\s\S]*)$/.exec(message);
+  return legacy ? { status: Number(legacy[1]), body: legacy[2] ?? "" } : null;
+}
+
 export function describeMcpFailure(error: unknown): { code: string; message: string } {
   if (error instanceof AgentSessionError) {
     return { code: error.code, message: error.message };
@@ -85,18 +100,20 @@ export function describeMcpFailure(error: unknown): { code: string; message: str
         "The P2E gateway redirected the request. Set P2E_GATEWAY_URL to the final address.",
     };
   }
-  const http = /HTTP (\d{3})\)?:?\s*([\s\S]*)$/.exec(message);
+  const http = httpFailure(error, message);
   if (http) {
-    const status = Number(http[1]);
+    const { status } = http;
     let code: string | undefined;
+    let rpcError: { code?: unknown; message?: unknown } | undefined;
     try {
-      const body = JSON.parse(http[2] ?? "") as { code?: unknown; error?: unknown };
+      const body = JSON.parse(http.body) as { code?: unknown; error?: unknown };
       code =
         typeof body.code === "string"
           ? body.code
           : typeof body.error === "string"
             ? body.error
             : undefined;
+      if (body.error && typeof body.error === "object") rpcError = body.error;
     } catch {
       code = undefined;
     }
@@ -124,6 +141,12 @@ export function describeMcpFailure(error: unknown): { code: string; message: str
     }
     if (status >= 500) {
       return { code: code ?? "PLATFORM_UNAVAILABLE", message: `P2E Inferno is unavailable (HTTP ${status}).` };
+    }
+    if (typeof rpcError?.code === "number") {
+      return {
+        code: "MCP_REQUEST_REJECTED",
+        message: `JSON-RPC ${rpcError.code}${typeof rpcError.message === "string" ? ` ${rpcError.message}` : ""} (HTTP ${status})`,
+      };
     }
     return { code: code ?? `HTTP_${status}`, message };
   }

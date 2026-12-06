@@ -18,6 +18,7 @@ jest.mock("./mcp", () => {
   };
 });
 
+import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { privateKeyToAccount } from "viem/accounts";
 import { toCoinType } from "viem";
 import type { ClientConfig } from "../config";
@@ -93,6 +94,27 @@ describe("startClient", () => {
     expect(message).toContain("P2E Inferno did not answer at https://www.p2einferno.com (HTTP 404");
     expect(message).toContain("P2E_GATEWAY_URL");
     expect(message).not.toMatch(/authoriz/i);
+  });
+
+  it("reports an MCP request the platform rejected as rejected, not unavailable", async () => {
+    global.fetch = sessionOk();
+    mockConnect.mockRejectedValueOnce(
+      new StreamableHTTPError(
+        400,
+        'Error POSTing to endpoint: {"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error: Invalid JSON"},"id":null}',
+      ),
+    );
+    const state = await startClient(config, { ens: ens as never });
+    const message = describeStartupState(state as never, config.gatewayBaseUrl).join("\n");
+    expect(message).toContain("answered at https://www.p2einferno.com but rejected the agent's request: JSON-RPC -32700");
+    expect(message).not.toMatch(/unavailable right now|has not authorized/);
+  });
+
+  it("reports an MCP 401 as missing authorization", async () => {
+    global.fetch = sessionOk();
+    mockConnect.mockRejectedValueOnce(new StreamableHTTPError(401, 'Error POSTing to endpoint: {"error":"invalid_token"}'));
+    const state = await startClient(config, { ens: ens as never });
+    expect(state).toMatchObject({ kind: "unauthorized", code: "AUTHORIZATION_REQUIRED" });
   });
 
   it("still treats an envelope refusal on the session as unauthorized", async () => {

@@ -309,6 +309,12 @@ export function describeStartupState(
           "Check that the site is running and that P2E_GATEWAY_URL in .env points to it, then try again.",
         ];
       }
+      if (state.detail.startsWith("MCP_REQUEST_REJECTED")) {
+        return [
+          `P2E Inferno answered at ${site} but rejected the agent's request: ${state.detail.slice("MCP_REQUEST_REJECTED: ".length)}.`,
+          "This is not an outage or an authorization problem. Try again; if it repeats, check the platform's server logs for /api/mcp.",
+        ];
+      }
       return state.detail.startsWith("GATEWAY_MISCONFIGURED")
         ? [
             `P2E Inferno at ${site} redirected the request, so no credentials were sent.`,
