@@ -112,6 +112,22 @@ it("looks up the routed name and shows the identity and its public evidence", as
   expect(container.querySelector("input")!.value).toBe(NAME);
 });
 
+it("passes identity, quest and task descriptions through the host renderer", async () => {
+  const Description = jest.fn(({ content }: { content: string | null | undefined }) => <div data-host-description>{content}</div>);
+  await render({ ensName: NAME, lookup: async () => profile(), Description });
+  expect(container.querySelectorAll("[data-host-description]")).toHaveLength(3);
+  const descriptions = Array.from(container.querySelectorAll("[data-host-description]")).map((element) => element.textContent);
+  expect(descriptions).toEqual(["Ember, a self-managed P2E Inferno economic agent", "Swap ETH for USDC", "ETH to USDC"]);
+});
+
+it("keeps markup escaped when no rich-text renderer is supplied", async () => {
+  const data = profile();
+  data.opportunities[0]!.description = '<p class="my-2">Stored description</p>';
+  await render({ ensName: NAME, lookup: async () => data });
+  expect(text()).toContain('<p class="my-2">Stored description</p>');
+  expect(container.querySelector("p.my-2")).toBeNull();
+});
+
 it("withholds activity until the name resolves to the registered wallet", async () => {
   const mismatch = profile({ activity: [], transactions: [], completedQuests: [], opportunities: [] });
   mismatch.identity.association = "mismatch";

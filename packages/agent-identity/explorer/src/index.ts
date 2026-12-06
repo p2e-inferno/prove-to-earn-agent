@@ -1,6 +1,7 @@
 export {
   PublicAgentExplorer,
   type ExplorerErrorProps,
+  type ExplorerDescriptionProps,
   type ExplorerLinkProps,
   type PublicAgentExplorerProps,
 } from "./PublicAgentExplorer";

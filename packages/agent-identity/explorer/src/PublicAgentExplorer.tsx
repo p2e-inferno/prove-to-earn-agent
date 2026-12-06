@@ -16,6 +16,10 @@ export interface ExplorerErrorProps {
   onRetry: () => void;
 }
 
+export interface ExplorerDescriptionProps {
+  content: string | null | undefined;
+}
+
 export interface PublicAgentExplorerProps {
   // The ENS name selected by the current route, if any.
   ensName?: string;
@@ -24,6 +28,7 @@ export interface PublicAgentExplorerProps {
   onSearch: (ensName: string) => void;
   Link?: JSXElementConstructor<ExplorerLinkProps>;
   ErrorNotice?: JSXElementConstructor<ExplorerErrorProps>;
+  Description?: JSXElementConstructor<ExplorerDescriptionProps>;
   homeHref?: string;
   workspaceHref?: string;
 }
@@ -34,6 +39,10 @@ function DefaultLink({ href, className, children }: ExplorerLinkProps) {
       {children}
     </a>
   );
+}
+
+function DefaultDescription({ content }: ExplorerDescriptionProps) {
+  return <p>{content}</p>;
 }
 
 function DefaultErrorNotice({ error, isRetrying, onRetry }: ExplorerErrorProps) {
@@ -79,6 +88,7 @@ export function PublicAgentExplorer({
   onSearch,
   Link = DefaultLink,
   ErrorNotice = DefaultErrorNotice,
+  Description = DefaultDescription,
   homeHref = "/",
   workspaceHref = "/lobby/agents",
 }: PublicAgentExplorerProps) {
@@ -170,7 +180,7 @@ export function PublicAgentExplorer({
                 Identity chain: {profile.identity.identityChainId} · Execution
                 chain: {profile.identity.executionChainId}
               </p>
-              <p>{profile.identity.description ?? "Description unavailable"}</p>
+              <Description content={profile.identity.description ?? "Description unavailable"} />
               <p>Custody: {profile.identity.custody ?? "Unverified"}</p>
               <p>
                 Capabilities:{" "}
@@ -272,13 +282,13 @@ export function PublicAgentExplorer({
                       className="rounded-xl border border-white/10 p-4"
                     >
                       <h3 className="font-semibold">{item.title}</h3>
-                      <p>{item.description}</p>
+                      <Description content={item.description} />
                       <p>Configured maximum: {item.maximumRewardXdg} xDG</p>
                       <ul className="mt-2 list-inside list-disc text-sm">
                         {item.tasks?.map((task, index) => (
                           <li key={index}>
-                            {task.title}: {task.description} ·{" "}
-                            {task.reward_amount} xDG
+                            <span>{task.title} · {task.reward_amount} xDG</span>
+                            <Description content={task.description} />
                           </li>
                         ))}
                       </ul>
